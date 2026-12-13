@@ -14,8 +14,6 @@ def upgrade() -> None:
         "UNSUBSCRIBE", "HARD_BOUNCE", "COMPLAINT", "MANUAL", name="suppression_reason"
     )
     import_status = sa.Enum("PREVIEWED", "COMMITTED", "REJECTED", name="import_status")
-    suppression_reason.create(op.get_bind(), checkfirst=True)
-    import_status.create(op.get_bind(), checkfirst=True)
     op.create_table(
         "contacts",
         sa.Column("id", sa.Integer(), primary_key=True),

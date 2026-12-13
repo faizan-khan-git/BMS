@@ -122,6 +122,6 @@ def authenticate_request(request: Request, db: Session) -> OperatorSession:
         raise HTTPException(status_code=401, detail="Session expired")
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         token = request.headers.get("X-CSRF-Token", "")
-        if not hmac.compare_digest(token, row.csrf_token):
+        if not token.isascii() or not hmac.compare_digest(token, row.csrf_token):
             raise HTTPException(status_code=403, detail="Invalid CSRF token")
     return row

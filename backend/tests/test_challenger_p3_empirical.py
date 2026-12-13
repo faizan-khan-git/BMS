@@ -992,8 +992,8 @@ class TestSuppressionAndStateSync:
         p3_db.refresh(recip)
         assert recip.status == CampaignRecipientStatus.COMPLAINED.value
 
-    def test_state_sync_fallback_across_all_campaigns(self, p3_db, template):
-        """Precedence 3: When campaign_id and outbox_id are None, updates across all campaigns."""
+    def test_untagged_bounce_preserves_per_message_state(self, p3_db, template):
+        """Untagged feedback applies to the global suppression ledger only."""
         camp1 = _create_approved_campaign(p3_db, template.id, "Fall 1")
         camp2 = _create_approved_campaign(p3_db, template.id, "Fall 2")
         email = "global.recipient@example.com"
@@ -1015,18 +1015,18 @@ class TestSuppressionAndStateSync:
         )
         p3_db.commit()
 
-        assert counts["outbox_messages"] == 2
-        assert counts["campaign_recipients"] == 2
+        assert counts["outbox_messages"] == 0
+        assert counts["campaign_recipients"] == 0
 
         p3_db.refresh(ob1)
         p3_db.refresh(ob2)
-        assert ob1.status == OutboxStatus.BOUNCED
-        assert ob2.status == OutboxStatus.BOUNCED
+        assert ob1.status == OutboxStatus.ACCEPTED
+        assert ob2.status == OutboxStatus.PENDING
 
         p3_db.refresh(cr1)
         p3_db.refresh(cr2)
-        assert cr1.status == CampaignRecipientStatus.BOUNCED.value
-        assert cr2.status == CampaignRecipientStatus.BOUNCED.value
+        assert cr1.status == CampaignRecipientStatus.DISPATCHED.value
+        assert cr2.status == CampaignRecipientStatus.QUEUED.value
 
     def test_soft_bounce_does_not_suppress_and_retries_properly(self, p3_db, template):
         """Transient soft bounce must NOT insert into suppressions and must set outbox to RETRY."""

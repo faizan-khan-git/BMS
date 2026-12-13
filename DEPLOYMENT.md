@@ -1,62 +1,135 @@
-# Deployment plan
+# Production deployment
 
-Production deployment is out of scope for the initial scaffold. Do not expose the development server publicly or connect live email credentials yet.
+This application ships two deployable modes:
 
-The current application still supports only the local mock provider. Production startup validation rejects debug mode, weak/default secret keys, missing operator password hashes, and insecure cookies; API docs are disabled in production mode. This is configuration hardening only and does not approve or make live sending available. Local Compose database ports bind to loopback. See [`BACKUP_RESTORE.md`](BACKUP_RESTORE.md) for the local dump and isolated restore drill; production storage/retention still needs an operator-approved design.
+1. **Mock mode** (`EMAIL_PROVIDER=mock`) — full workflow, no external email.
+2. **Amazon SES mode** (`EMAIL_PROVIDER=ses`) — real permission-based delivery with
+   signed provider events.
 
-## Before any production release
+Production startup validation refuses to boot when the configuration is unsafe.
 
-- Complete application phases for authentication, data model, consent evidence, suppression, queued delivery, events, and reporting.
-- Complete provider webhook signature/replay handling, operator MFA, retention/deletion, and integration test coverage.
-- Decide data residency, jurisdiction, retention, deletion, backup, and incident procedures.
-- Use a supported production hosting target with private network boundaries; no public database or Redis.
-- Terminate HTTPS and configure secure cookies, CSRF defenses, operator MFA, access logging, and secret management.
-- Separate development/staging/production credentials and databases.
-- Set database encryption, automated backups, point-in-time recovery where available, and perform a restore drill.
-- Add worker health, queue depth, provider quota, bounce, complaint, and webhook-lag alerts. Redact addresses and message content from logs.
-- Verify provider webhook signatures and replay protection; test pause/circuit-break behavior.
-- Apply dependency scanning, migrations review, deployment rollback, and security review.
-- Set explicit sending caps and spend caps. Start with a small operator-approved test audience of consenting recipients.
+## What the production stack contains
 
-## Release sequence
+`docker-compose.prod.yml` defines six services:
 
-1. Local mock-only development.
-2. Staging with synthetic contacts and deterministic mock outcomes.
-3. Security, restore, and unsubscribe/suppression review.
-4. Separate approval to choose and purchase/enable production services.
-5. Provider integration in staging, event verification, quota controls, then restricted production pilot.
+| Service | Role |
+|---|---|
+| `migrate` | One-shot `alembic upgrade head`; must succeed before web/worker start |
+| `web` | FastAPI + compiled React UI, bound to `127.0.0.1:8000` |
+| `worker` | Outbox dispatcher (`python -m app.worker`) with claim/lease and retry sweeps |
+| `pgbouncer` | Transaction-mode pooler on `127.0.0.1:6432` |
+| `postgres` | PostgreSQL 16, private network only |
+| `redis` | Redis 7 for ISP token buckets, private network only |
 
-## Containerized Production Deployment
+`docker-compose.tls.yml` adds Caddy for automatic HTTPS and a strict CSP.
+AWS SNS requires a public HTTPS endpoint, so the TLS overlay (or an equivalent
+load balancer) is **mandatory** for real bounce/complaint ingestion.
 
-A production-hardened multi-stage `Dockerfile` and `docker-compose.prod.yml` are provided.
+## Required configuration
 
-### Characteristics:
-1. **Multi-Stage Build**: Node 20 compiles the React application into `frontend/dist`; Python 3.12 slim runs the application with an unprivileged system user (`bms:bms`, UID 10001).
-2. **Private Network Isolation**: PostgreSQL and Redis run on an isolated bridge network with zero published host ports.
-3. **Secret Injection**: Secrets are loaded from mounted Docker secrets files in `/run/secrets/` via `*_FILE` settings variables, preventing credentials from appearing in environment variables or process listings.
+Create the Docker secret files first:
 
-### Launch Procedure:
+```bash
+python backend/scripts/generate_prod_secrets.py --output-dir ./secrets
+```
 
-1. **Generate Production Secrets**:
-   ```bash
-   python backend/scripts/generate_prod_secrets.py --output-dir ./secrets
-   ```
-   *Note: Save the printed operator credentials in your secure password manager.*
+The generator writes the operator bootstrap credentials, stable signing keys, PostgreSQL administrator password, restricted runtime URL, and PgBouncer user list into the private secrets directory. It refuses to overwrite an existing set. Enroll the TOTP secret and move the initial password to the operator's password manager. Linux bind-mounted service files can be read by the individual containers through their mounts. Keep the enclosing directory at mode 0700 and provision equivalent ACLs on Windows.
 
-2. **Start Production Stack**:
-   ```bash
-   docker compose -f docker-compose.prod.yml up -d --build
-   ```
+Existing installations must preserve the current PostgreSQL password, unsubscribe signing key and operator credentials. Before upgrading, provision a separate `bms_runtime` login password in the secret manager, put its PgBouncer connection string in `database_url.txt` and its matching entry in `secrets/userlist.txt`. The migration job creates the runtime role and grants access to BMS tables. The web and worker receive only the runtime URL. Stop old workers before migrating and retain a tested pre-upgrade backup.
 
-3. **Run Database Migrations**:
-   ```bash
-   docker compose -f docker-compose.prod.yml exec web alembic upgrade head
-   ```
+Export runtime configuration (or place it in a `.env` used by Compose):
 
-4. **Verify Health**:
-   ```bash
-   curl -f http://127.0.0.1:8000/health
-   curl -f http://127.0.0.1:8000/ready
-   ```
+```bash
+export PUBLIC_BASE_URL="https://mail.example.com"
+export MAIL_FROM_NAME="Example News"
+export MAIL_FROM_ADDRESS="news@example.com"
+export MAIL_FROM_DOMAIN="bounces.example.com"
+export CUSTOM_MAIL_FROM_DOMAIN="bounces.example.com"
+export REPLY_TO_ADDRESS="support@example.com"
 
-Never deploy with `DEBUG` enabled, development keys, public docs endpoints, open admin routes, or a mock setting that silently falls through to a real provider.
+export EMAIL_PROVIDER="ses"
+export SES_CONFIGURATION_SET="bms-events"
+export SNS_TOPIC_ARN="arn:aws:sns:us-east-1:123456789012:bms-events"
+export OPERATOR_TEST_ADDRESS="operator@example.com"
+export MAX_SENDS_PER_SECOND=1 MAX_SENDS_PER_DAY=200
+export SES_IP_POOL=""            # optional dedicated pool name
+export AWS_REGION="us-east-1"
+```
+
+Provider failure conditions enforced at startup when `APP_ENV=production`:
+
+| Setting | Requirement |
+|---|---|
+| `DEBUG` | must be `false` |
+| `SECRET_KEY`, `UNSUBSCRIBE_SIGNING_KEY`, `WEBHOOK_SIGNING_SECRET` | unique, ≥32 chars, not placeholders |
+| `OPERATOR_PASSWORD_HASH` | configured |
+| `OPERATOR_TOTP_SECRET` | configured (operator MFA) |
+| `SECURE_COOKIES` | `true` |
+| `PUBLIC_BASE_URL` | `https://` URL |
+| `SES_CONFIGURATION_SET` | required when `EMAIL_PROVIDER=ses` |
+| `MAIL_FROM_ADDRESS` / `MAIL_FROM_DOMAIN` | must not use `example.test` when `EMAIL_PROVIDER=ses` |
+
+AWS credentials are **not** placed in environment variables. Attach an instance
+role or task role with `ses:SendEmail` for the permitted identity and `ses:GetAccount` to read the regional account limits.
+
+## Amazon SES prerequisites
+
+Complete these in AWS before enabling `EMAIL_PROVIDER=ses`:
+
+1. Verify the sending domain and the MAIL FROM subdomain; publish SPF, DKIM,
+   and DMARC (`backend/scripts/verify_domain_dns.py` checks published records using the SES DKIM selectors).
+2. Request production access to leave the SES sandbox.
+3. Create a configuration set with an SNS event destination for
+   `SEND`, `DELIVERY`, `BOUNCE`, `COMPLAINT`, `REJECT`, and `RENDERING_FAILURE`.
+4. Ensure the SNS topic can reach `${PUBLIC_BASE_URL}/webhooks/aws-sns`
+   over the public internet. The endpoint auto-confirms the subscription using
+   `SubscribeURL` after strict host validation.
+5. Set `MAIL_FROM_ADDRESS` to an address on the verified domain and
+   `MAIL_FROM_DOMAIN` to the MAIL FROM subdomain.
+
+Configure the SNS topic to use signature version 2 (SHA-256). BMS verifies each signature, checks the topic and handles repeat deliveries idempotently. Hard bounces and complaints are inserted into the
+global suppression ledger and evaluated by the deliverability circuit breaker.
+
+## Launch sequence
+
+```bash
+export APP_DOMAIN=mail.example.com ACME_EMAIL=ops@example.com
+compose=(docker compose -f docker-compose.prod.yml -f docker-compose.tls.yml)
+
+docker build -t "${BMS_IMAGE:-bms:production}" .
+"${compose[@]}" build postgres redis pgbouncer caddy
+"${compose[@]}" up -d --no-build --wait
+"${compose[@]}" ps
+curl -fsS "${PUBLIC_BASE_URL}/ready"
+"${compose[@]}" exec -T worker python -m app.worker --health
+```
+
+`/ready` returns HTTP 503 when PostgreSQL is unreachable, and in production also
+when Redis is unreachable (throttling would otherwise silently degrade).
+
+## Operational checklist before the first real campaign
+
+- [ ] `python backend/scripts/security_audit.py` passes with `EMAIL_PROVIDER=ses`.
+- [ ] `pytest` passes, including `tests/test_postgres_regressions.py`.
+- [ ] Domain shows SPF pass, DKIM pass, DMARC alignment.
+- [ ] Send one message to an operator mailbox and confirm:
+      `List-Unsubscribe`, `List-Unsubscribe-Post: List-Unsubscribe=One-Click`,
+      correct `Return-Path`, and a working one-click URL.
+- [ ] Trigger a test bounce/complaint through SES and confirm suppression appears.
+- [ ] Confirm `MAX_SENDS_PER_MINUTE`, `MAX_CAMPAIGN_RECIPIENTS`, and per-ISP
+      token buckets match the approved sending plan.
+- [ ] Enable automated PostgreSQL backups and rehearse a restore.
+- [ ] Configure log shipping and alerting on `/system/alerts` output.
+- [ ] Keep the unsubscribe signing key stable for already delivered links. Verify credential recovery and rotation procedures.
+
+## Rollback
+
+1. Pause or cancel the campaign in the UI (audited).
+2. Set `EMAIL_PROVIDER=mock` and recreate web/worker to stop external sending.
+3. Keep the worker stopped during a binary or database rollback. Revision `0011_live_dispatch` introduces durable submission evidence. To return to an earlier schema, restore the verified pre-upgrade backup into an isolated database and reconcile all later sends and suppressions before any dispatch resumes.
+
+## Dispatch and feedback
+
+The operator reviews the provider, sender and list-specific audience before approval. A mock campaign stays bound to mock delivery after a provider switch. The worker enforces the campaign schedule and shared rolling limits. A configured operator-test campaign uses the same consent and suppression checks.
+
+The worker commits each SES submission intent before contacting AWS. After an ambiguous response or worker crash, the job enters `UNCERTAIN`. Keep that job on hold and reconcile it against signed SES feedback using its outbox tag and provider message ID. A late signed notification can resolve the job. Investigate `ses_feedback_overdue`, SNS subscription health and SES event destination settings before resuming campaign traffic. Increasing the caps requires a separate volume and deliverability review.

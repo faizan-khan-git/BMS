@@ -11,12 +11,12 @@ from threading import Lock
 from time import monotonic
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import func, select, text, update
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.auth import (
@@ -28,7 +28,7 @@ from app.auth import (
     password_hash,
     verify_totp_code,
 )
-from app.db import engine
+from app.db import SessionLocal, engine
 from app.imports import ColumnMapping, commit_batch, make_batch, read_csv, validate_mapping
 from app.logging_config import configure_logging
 from app.models import (
@@ -41,6 +41,7 @@ from app.models import (
     CampaignStatus,
     ConsentRecord,
     Contact,
+    DispatchAttempt,
     EmailTemplate,
     ImportBatch,
     ImportStatus,
@@ -49,15 +50,22 @@ from app.models import (
     OutboxStatus,
     Suppression,
     SuppressionReason,
+    WorkerHeartbeat,
     normalize_email,
 )
 from app.settings import settings
-from app.suppression import make_unsubscribe_token, verify_unsubscribe_token
+from app.suppression import (
+    make_unsubscribe_token,
+    upsert_global_suppression,
+    verify_unsubscribe_token,
+)
 from app.templates import TemplateInput, render_preview, template_values
 from app.webhooks.sns_router import process_sns_notification
 from app.worker import enqueue_campaign
 
 configure_logging()
+
+MAX_WEBHOOK_BYTES = 1_000_000
 
 
 @asynccontextmanager
@@ -70,18 +78,47 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="Bulk Mail Management System",
     version="0.1.0",
-    description="Internal campaign operations API. Initial scaffold is mock-provider only.",
+    description="Permission-based campaign operations with mock or Amazon SES delivery.",
     docs_url=None if settings.app_env == "production" else "/docs",
     redoc_url=None if settings.app_env == "production" else "/redoc",
     openapi_url=None if settings.app_env == "production" else "/openapi.json",
     lifespan=lifespan,
 )
 
+
+async def bounded_body(request: Request, limit: int) -> bytes:
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, "Request body too large")
+        data.extend(chunk)
+    return bytes(data)
+
+
 _attempts: dict[str, deque[float]] = defaultdict(deque)
 _attempts_lock = Lock()
 
 
 def enforce_rate_limit(key: str, *, limit: int, window: int) -> None:
+    if settings.app_env == "production":
+        from redis import Redis, RedisError
+
+        from app.throttling import redis_client
+
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        try:
+            client: Redis = redis_client(settings.redis_url)
+            count = client.eval(
+                "local n=redis.call('INCR',KEYS[1]); if n==1 then redis.call('EXPIRE',KEYS[1],ARGV[1]) end; return n",
+                1,
+                "bms:http:" + key_hash,
+                window,
+            )
+        except RedisError as exc:
+            raise HTTPException(503, "Rate limiter temporarily unavailable") from exc
+        if count > limit:
+            raise HTTPException(429, "Rate limit exceeded; try again later")
+        return
     now = monotonic()
     with _attempts_lock:
         if key not in _attempts and len(_attempts) >= 10_000:
@@ -117,15 +154,11 @@ async def operator_access_boundary(request: Request, call_next):
         or raw_path.startswith("/api/v1/unsubscribe/")
         or raw_path.startswith("/api/unsubscribe/")
     )
-    is_static = (
-        path == "/"
-        or path.startswith("/assets/")
-        or path.endswith((".js", ".css", ".ico", ".svg", ".png", ".woff2", ".html"))
-    )
+    is_static = path == "/" or path.startswith("/assets/") or path == "/favicon.ico"
     if settings.app_env != "production":
         public_paths.update({"/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"})
     if path not in public_paths and not is_unsubscribe and not is_static:
-        db = next(get_db())
+        db = SessionLocal()
         try:
             session = authenticate_request(request, db)
             request.state.operator_session_id = session.id
@@ -158,7 +191,7 @@ def health() -> dict[str, str]:
 
 @app.get("/ready", tags=["system"])
 def readiness() -> JSONResponse:
-    """Readiness: required persistent storage is reachable."""
+    """Readiness: persistent storage and, in production, the rate limiter are reachable."""
     try:
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
@@ -166,7 +199,28 @@ def readiness() -> JSONResponse:
         return JSONResponse(
             status_code=503, content={"status": "not_ready", "database": "unavailable"}
         )
-    return JSONResponse(content={"status": "ready", "database": "available"})
+
+    redis_state = "not_configured"
+    if settings.redis_url:
+        try:
+            from redis import Redis
+
+            client = Redis.from_url(settings.redis_url, socket_timeout=1.0)
+            client.ping()
+            redis_state = "available"
+        except Exception:
+            redis_state = "unavailable"
+            if settings.app_env == "production":
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "status": "not_ready",
+                        "database": "available",
+                        "redis": redis_state,
+                    },
+                )
+
+    return JSONResponse(content={"status": "ready", "database": "available", "redis": redis_state})
 
 
 class LoginRequest(BaseModel):
@@ -255,7 +309,10 @@ def logout(response: Response, request: Request, db: Session = Depends(get_db)) 
 
 @app.post("/imports/preview", tags=["imports"])
 async def import_preview(
-    file: UploadFile = File(...), mapping_json: str = Form(...), db: Session = Depends(get_db)
+    file: UploadFile = File(...),
+    mapping_json: str = Form(...),
+    db: Session = Depends(get_db),
+    list_name: str = Form("default", min_length=1, max_length=100),
 ) -> dict:
     enforce_rate_limit(
         f"imports:{getattr(db, 'info', {}).get('actor', 'operator')}", limit=20, window=3600
@@ -268,7 +325,7 @@ async def import_preview(
         ) from exc
     filename, headers, rows = await read_csv(file)
     mapping_dict = validate_mapping(mapping, headers)
-    batch, token, report, counts = make_batch(filename, rows, mapping_dict, db)
+    batch, token, report, counts = make_batch(filename, rows, mapping_dict, db, list_name=list_name)
     audit(db, "imports.previewed", detail=f"batch_id={batch.id};rows={len(rows)}")
     db.commit()
     return {
@@ -298,14 +355,43 @@ def import_commit(
 
 
 @app.get("/contacts", tags=["contacts"])
-def list_contacts(db: Session = Depends(get_db)) -> list[dict]:
-    contacts = db.query(Contact).order_by(Contact.created_at.desc()).limit(1000).all()
+def list_contacts(
+    q: str | None = None,
+    limit: int | None = None,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    page_size = min(max(1, limit or settings.contacts_page_size), 500)
+    from sqlalchemy.orm import selectinload
+
+    query = db.query(Contact).options(selectinload(Contact.consent_records))
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        query = query.filter(
+            Contact.email_normalized.ilike(pattern) | Contact.display_name.ilike(pattern)
+        )
+    contacts = (
+        query.order_by(Contact.created_at.desc(), Contact.id.desc())
+        .offset(max(0, offset))
+        .limit(page_size)
+        .all()
+    )
     return [
         {
             "id": contact.id,
             "email": contact.email,
             "display_name": contact.display_name,
             "consent_records": len(contact.consent_records),
+            "evidence": [
+                {
+                    "source": r.source,
+                    "list_name": r.list_name,
+                    "purpose": r.purpose,
+                    "consented_at": r.consented_at.isoformat(),
+                    "provenance": r.provenance,
+                }
+                for r in contact.consent_records
+            ],
             "created_at": contact.created_at.isoformat(),
         }
         for contact in contacts
@@ -319,16 +405,19 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)) -> dict[str, 
         raise HTTPException(404, "Contact not found")
     address = contact.email_normalized
     redacted_campaigns = 0
-    for campaign in db.query(Campaign).all():
+    for campaign in db.query(Campaign).order_by(Campaign.id).with_for_update().yield_per(50):
         snapshot = campaign.recipient_snapshot
         if snapshot:
             changed = any(row.get("email") == address for row in snapshot)
+            if not changed:
+                continue
             campaign.recipient_snapshot = [
                 (
                     {
                         key: value
                         for key, value in row.items()
-                        if key not in {"email", "unsubscribe_token", "consent_record_id"}
+                        if key
+                        not in {"email", "display_name", "unsubscribe_token", "consent_record_id"}
                     }
                     | {
                         "contact_id": row.get("contact_id"),
@@ -351,12 +440,17 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)) -> dict[str, 
             email_normalized=f"deleted-contact-{contact_id}",
             contact_id=None,
             consent_record_id=None,
+            unsubscribe_token="",
             status=CampaignRecipientStatus.CANCELLED.value,
         )
     )
-    outbox_rows = db.query(OutboxMessage).filter(
-        (OutboxMessage.contact_id == contact_id) | (OutboxMessage.email_normalized == address)
-    ).all()
+    outbox_rows = (
+        db.query(OutboxMessage)
+        .filter(
+            (OutboxMessage.contact_id == contact_id) | (OutboxMessage.email_normalized == address)
+        )
+        .all()
+    )
     for message in outbox_rows:
         message.contact_id = None
         message.email_normalized = f"deleted-contact-{contact_id}"
@@ -366,6 +460,24 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)) -> dict[str, 
         if message.status in {OutboxStatus.PENDING, OutboxStatus.RETRY}:
             message.status = OutboxStatus.FAILED
             message.last_error = "contact_personal_data_deleted"
+    for log in db.scalars(
+        select(AuditEvent).where(AuditEvent.detail.icontains(address, autoescape=True))
+    ):
+        log.detail = "[redacted]"
+    for event in db.scalars(
+        select(CampaignEvent).where(
+            CampaignEvent.event_key.icontains(address, autoescape=True)
+            | CampaignEvent.detail.icontains(address, autoescape=True)
+            | CampaignEvent.outbox_id.in_([m.id for m in outbox_rows])
+        )
+    ):
+        if address in event.event_key.lower():
+            fields = event.event_key.split(":", 2)
+            if len(fields) == 3 and fields[0] == "sns":
+                event.event_key = (
+                    "sns:" + fields[1] + ":" + hashlib.sha256(fields[2].encode()).hexdigest()
+                )
+        event.detail = None
     for batch in db.query(ImportBatch).filter(ImportBatch.status == ImportStatus.PREVIEWED).all():
         if any(row.get("email_normalized") == address for row in (batch.rows_snapshot or [])):
             batch.status = ImportStatus.REJECTED
@@ -390,21 +502,26 @@ def delete_contact(contact_id: int, db: Session = Depends(get_db)) -> dict[str, 
 class CampaignDraft(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     template_id: int
+    list_name: str = Field(default="default", min_length=1, max_length=100)
+    scheduled_at: AwareDatetime | None = None
+    operator_test: bool = False
     consent_purpose: str = Field(min_length=1, max_length=300)
 
 
-def campaign_out(campaign: Campaign, *, include_snapshot: bool = False) -> dict:
-    count = len(campaign.recipient_snapshot or [])
-    if count == 0:
-        try:
-            if hasattr(campaign, "recipients") and campaign.recipients:
-                count = len(campaign.recipients)
-        except Exception:
-            pass
+def campaign_out(
+    campaign: Campaign, *, include_snapshot: bool = False, recipient_count: int | None = None
+) -> dict:
+    count = (
+        recipient_count if recipient_count is not None else len(campaign.recipient_snapshot or [])
+    )
     result = {
         "id": campaign.id,
         "name": campaign.name,
         "template_id": campaign.template_id,
+        "provider": campaign.provider,
+        "list_name": campaign.list_name,
+        "operator_test": campaign.operator_test,
+        "scheduled_at": campaign.scheduled_at.isoformat() if campaign.scheduled_at else None,
         "consent_purpose": campaign.consent_purpose,
         "status": campaign.status.value,
         "approved_at": campaign.approved_at.isoformat() if campaign.approved_at else None,
@@ -429,15 +546,21 @@ def campaign_eligibility(campaign: Campaign, db: Session) -> dict:
         FROM contacts c
         JOIN consent_records cr ON cr.id = (
             SELECT id FROM consent_records
-            WHERE contact_id = c.id AND purpose = :consent_purpose
-            ORDER BY consented_at DESC
+            WHERE contact_id = c.id AND purpose = :consent_purpose AND list_name = :list_name
+            ORDER BY consented_at DESC, id DESC
             LIMIT 1
         )
         LEFT JOIN suppressions s ON s.email_normalized = c.email_normalized
-        WHERE s.id IS NULL
+        WHERE (:test_only = false OR c.email_normalized = :test_address) AND s.id IS NULL
         ORDER BY c.id ASC;
     """)
-    rows = db.execute(eligible_stmt, {"consent_purpose": campaign.consent_purpose}).fetchall()
+    params = {
+        "consent_purpose": campaign.consent_purpose,
+        "list_name": campaign.list_name or "default",
+        "test_only": bool(campaign.operator_test),
+        "test_address": settings.operator_test_address.strip().lower(),
+    }
+    rows = db.execute(eligible_stmt, params).fetchall()
 
     excluded_stmt = text("""
         SELECT 
@@ -450,23 +573,24 @@ def campaign_eligibility(campaign: Campaign, db: Session) -> dict:
         LEFT JOIN suppressions s ON s.email_normalized = c.email_normalized
         LEFT JOIN consent_records cr ON cr.id = (
             SELECT id FROM consent_records
-            WHERE contact_id = c.id AND purpose = :consent_purpose
-            ORDER BY consented_at DESC
+            WHERE contact_id = c.id AND purpose = :consent_purpose AND list_name = :list_name
+            ORDER BY consented_at DESC, id DESC
             LIMIT 1
         )
-        WHERE s.id IS NOT NULL OR cr.id IS NULL
+        WHERE (:test_only = false OR c.email_normalized = :test_address) AND (s.id IS NOT NULL OR cr.id IS NULL)
         ORDER BY c.id ASC;
     """)
-    excluded_rows = db.execute(excluded_stmt, {"consent_purpose": campaign.consent_purpose}).fetchall()
+    excluded_rows = db.execute(excluded_stmt, params).fetchall()
 
     eligible = [
-        {"contact_id": r.contact_id, "email": r.email_normalized, "consent_record_id": r.consent_record_id}
+        {
+            "contact_id": r.contact_id,
+            "email": r.email_normalized,
+            "consent_record_id": r.consent_record_id,
+        }
         for r in rows
     ]
-    excluded = [
-        {"contact_id": r.contact_id, "reason": r.reason}
-        for r in excluded_rows
-    ]
+    excluded = [{"contact_id": r.contact_id, "reason": r.reason} for r in excluded_rows]
 
     return {
         "eligible_count": len(eligible),
@@ -478,9 +602,33 @@ def campaign_eligibility(campaign: Campaign, db: Session) -> dict:
 
 @app.get("/campaigns", tags=["campaigns"])
 def list_campaigns(db: Session = Depends(get_db)) -> list[dict]:
-    return [
-        campaign_out(item) for item in db.query(Campaign).order_by(Campaign.updated_at.desc()).all()
-    ]
+    from sqlalchemy.orm import defer
+
+    json_length = func.json_array_length
+    relational_count = (
+        select(func.count(CampaignRecipient.id))
+        .where(CampaignRecipient.campaign_id == Campaign.id)
+        .scalar_subquery()
+    )
+    # NULL snapshots can be SQL NULL or JSON null on pre-existing drafts.
+    if db.get_bind().dialect.name == "postgresql":
+        from sqlalchemy import case
+
+        size = case(
+            (
+                func.json_typeof(Campaign.recipient_snapshot) == "array",
+                json_length(Campaign.recipient_snapshot),
+            ),
+            else_=0,
+        )
+    else:
+        size = json_length(Campaign.recipient_snapshot)
+    rows = db.execute(
+        select(Campaign, func.coalesce(func.nullif(size, 0), relational_count))
+        .options(defer(Campaign.recipient_snapshot), defer(Campaign.frozen_content))
+        .order_by(Campaign.updated_at.desc())
+    )
+    return [campaign_out(item, recipient_count=count) for item, count in rows]
 
 
 @app.get("/dashboard/summary", tags=["reports"])
@@ -512,7 +660,9 @@ def dashboard_summary(db: Session = Depends(get_db)) -> dict[str, int]:
 def create_campaign(payload: CampaignDraft, db: Session = Depends(get_db)) -> dict:
     if db.get(EmailTemplate, payload.template_id) is None:
         raise HTTPException(404, "Template not found")
-    item = Campaign(**payload.model_dump())
+    if payload.operator_test and not settings.operator_test_address:
+        raise HTTPException(422, "Configure OPERATOR_TEST_ADDRESS before creating a test campaign")
+    item = Campaign(**payload.model_dump(), provider=settings.email_provider)
     db.add(item)
     db.flush()
     audit(db, "campaigns.created", detail=f"campaign_id={item.id}")
@@ -534,11 +684,45 @@ def preview_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
         detail=f"campaign_id={item.id};eligible={report['eligible_count']}",
     )
     db.commit()
+    template = db.get(EmailTemplate, item.template_id)
+    report.update(
+        provider=item.provider,
+        sender_email=template.sender_email if template else "",
+        review_digest=_review_digest(item, template, report) if template else "",
+    )
     return report
 
 
+def _review_digest(campaign, template, report):
+    import json
+
+    data = [
+        campaign.id,
+        campaign.provider,
+        campaign.list_name,
+        campaign.consent_purpose,
+        template.subject,
+        template.sender_name,
+        template.sender_email,
+        template.mailing_address,
+        template.html_body,
+        template.text_body,
+        report["eligible"],
+    ]
+    return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
+
+
+class CampaignApproval(BaseModel):
+    provider: str
+    sender_email: str
+    recipient_count: int
+    review_digest: str = Field(max_length=64)
+
+
 @app.post("/campaigns/{campaign_id}/approve", tags=["campaigns"])
-def approve_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
+def approve_campaign(
+    campaign_id: int, db: Session = Depends(get_db), approval: CampaignApproval | None = None
+) -> dict:
     item = db.query(Campaign).filter(Campaign.id == campaign_id).with_for_update().first()
     if item is None:
         raise HTTPException(404, "Campaign not found")
@@ -548,6 +732,21 @@ def approve_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
     if template is None:
         raise HTTPException(409, "Campaign template no longer exists")
     report = campaign_eligibility(item, db)
+    if item.provider != settings.email_provider:
+        raise HTTPException(409, "Campaign belongs to a different sending provider")
+    if item.provider == "ses":
+        if template.sender_email.lower() != settings.mail_from_address.lower():
+            raise HTTPException(422, "Template sender must match the configured SES sender")
+        if (
+            not approval
+            or approval.provider != "ses"
+            or approval.sender_email != template.sender_email
+            or approval.recipient_count != report["eligible_count"]
+            or approval.review_digest != _review_digest(item, template, report)
+        ):
+            raise HTTPException(
+                409, "Review the current SES sender, message and eligible audience before approval"
+            )
     if not report["eligible"]:
         raise HTTPException(422, "Campaign has no eligible recipients")
     if report["eligible_count"] > settings.max_campaign_recipients:
@@ -555,12 +754,7 @@ def approve_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
             422,
             f"Eligible audience exceeds MAX_CAMPAIGN_RECIPIENTS ({settings.max_campaign_recipients})",
         )
-    suppression = set(db.scalars(select(Suppression.email_normalized)).all())
-    recipients = [
-        recipient for recipient in report["eligible"] if recipient["email"] not in suppression
-    ]
-    if not recipients:
-        raise HTTPException(422, "All recipients became suppressed during approval")
+    recipients = report["eligible"]
     for recipient in recipients:
         recipient["unsubscribe_token"] = make_unsubscribe_token(
             item.id, int(recipient["contact_id"]), str(recipient["email"])
@@ -607,12 +801,19 @@ def approve_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/campaigns/{campaign_id}/enqueue-mock", tags=["campaigns"])
 def queue_mock_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict[str, int | str]:
+    if settings.email_provider != "mock":
+        raise HTTPException(409, "Mock queue is available only in mock mode")
+    return queue_campaign(campaign_id, db)
+
+
+@app.post("/campaigns/{campaign_id}/enqueue", tags=["campaigns"])
+def queue_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict[str, int | str]:
     try:
         added = enqueue_campaign(campaign_id, db)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from exc
     db.commit()
-    return {"status": "queued_mock", "new_jobs": added}
+    return {"status": f"queued_{settings.email_provider}", "new_jobs": added}
 
 
 @app.get("/campaigns/{campaign_id}/events", tags=["campaigns"])
@@ -621,7 +822,7 @@ def campaign_events(campaign_id: int, db: Session = Depends(get_db)) -> list[dic
         raise HTTPException(404, "Campaign not found")
     rows = (
         db.query(CampaignEvent)
-        .filter(CampaignEvent.campaign_id == campaign_id)
+        .filter(CampaignEvent.campaign_id == campaign_id, CampaignEvent.hidden.is_(False))
         .order_by(CampaignEvent.created_at, CampaignEvent.id)
         .all()
     )
@@ -642,14 +843,26 @@ def delete_campaign_events(campaign_id: int, db: Session = Depends(get_db)) -> d
         raise HTTPException(404, "Campaign not found")
     deleted = (
         db.query(CampaignEvent)
-        .filter(CampaignEvent.campaign_id == campaign_id)
-        .delete(synchronize_session=False)
+        .filter(CampaignEvent.campaign_id == campaign_id, CampaignEvent.hidden.is_(False))
+        .update({"hidden": True, "detail": None}, synchronize_session=False)
     )
     audit(db, "campaigns.events_deleted", detail=f"campaign_id={campaign_id};count={deleted}")
     db.commit()
     return {"deleted": deleted}
 
 
+def record_unsubscribe_event(db: Session, campaign_id: int, key: str, detail: str) -> None:
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    insert = postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
+    db.execute(
+        insert(CampaignEvent)
+        .values(event_key=key, campaign_id=campaign_id, event_type="unsubscribed", detail=detail)
+        .on_conflict_do_nothing(index_elements=["event_key"])
+    )
+
+
+@app.get("/v1/unsubscribe/one-click/{token}", response_class=HTMLResponse, include_in_schema=False)
 @app.get("/unsubscribe/{token}", response_class=HTMLResponse, include_in_schema=False)
 def unsubscribe_confirmation(token: str) -> HTMLResponse:
     if len(token) > 180 or not re.fullmatch(r"\d+\.\d+\.[a-f0-9]{64}", token):
@@ -687,9 +900,8 @@ def unsubscribe(token: str, request: Request, db: Session = Depends(get_db)) -> 
         recipient_row = None
 
     is_recipient = recipient_row is not None or (
-        campaign and any(
-            int(row.get("contact_id", -1)) == contact_id for row in (campaign.recipient_snapshot or [])
-        )
+        campaign
+        and any(row.get("contact_id") == contact_id for row in (campaign.recipient_snapshot or []))
     )
     if (
         not is_recipient
@@ -697,27 +909,14 @@ def unsubscribe(token: str, request: Request, db: Session = Depends(get_db)) -> 
         or not verify_unsubscribe_token(token, campaign_id, contact_id, contact.email_normalized)
     ):
         raise HTTPException(404, "Unsubscribe link not found")
-    suppression = db.scalar(
-        select(Suppression).where(Suppression.email_normalized == contact.email_normalized)
+    upsert_global_suppression(
+        db,
+        contact.email_normalized,
+        SuppressionReason.UNSUBSCRIBE,
+        source="operator_campaign_unsubscribe",
     )
-    if suppression is None:
-        db.add(
-            Suppression(
-                email_normalized=contact.email_normalized,
-                reason=SuppressionReason.UNSUBSCRIBE,
-                source="operator_campaign_unsubscribe",
-            )
-        )
     event_key = f"unsubscribe:{campaign_id}:{contact_id}"
-    if db.scalar(select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)) is None:
-        db.add(
-            CampaignEvent(
-                event_key=event_key,
-                campaign_id=campaign_id,
-                event_type="unsubscribed",
-                detail="global suppression applied",
-            )
-        )
+    record_unsubscribe_event(db, campaign_id, event_key, "global suppression applied")
     audit(db, "contacts.unsubscribed", detail=f"campaign_id={campaign_id};contact_id={contact_id}")
     db.commit()
     return {"status": "unsubscribed"}
@@ -726,35 +925,27 @@ def unsubscribe(token: str, request: Request, db: Session = Depends(get_db)) -> 
 @app.post("/api/v1/unsubscribe/one-click/{token}", tags=["suppression"])
 @app.post("/v1/unsubscribe/one-click/{token}", tags=["suppression"], include_in_schema=False)
 @app.post("/unsubscribe/one-click/{token}", tags=["suppression"], include_in_schema=False)
-def rfc8058_one_click_unsubscribe(
-    token: str,
-    request: Request,
-    body: bytes = Body(default=b""),
-    db: Session = Depends(get_db),
-) -> Response:
-    """RFC 8058 Native One-Click Unsubscribe Endpoint.
+async def one_click_http(token: str, request: Request, db: Session = Depends(get_db)) -> Response:
+    from urllib.parse import parse_qs
 
-    Invoked via automated HTTP POST by mailbox provider clients (Google/Yahoo).
-    Exempt from operator session cookies. Immediate suppression (<200ms).
-    """
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type == "multipart/form-data":
+        async with request.form(max_fields=2, max_files=0, max_part_size=128) as form:
+            valid = form.getlist("List-Unsubscribe") == ["One-Click"]
+    else:
+        raw = await bounded_body(request, 256)
+        valid = parse_qs(raw).get(b"List-Unsubscribe") == [b"One-Click"]
+    return rfc8058_one_click_unsubscribe(
+        token, request, b"List-Unsubscribe=One-Click" if valid else b"", db
+    )
+
+
+def rfc8058_one_click_unsubscribe(
+    token: str, request: Request, body: bytes, db: Session
+) -> Response:
     client_ip = request.client.host if request.client else "unknown"
     enforce_rate_limit(f"rfc8058:{client_ip}", limit=300, window=60)
-
-    body_bytes = body
-    if not body_bytes and hasattr(request, "body"):
-        b = request.body
-        if callable(b):
-            res = b()
-            if isinstance(res, (bytes, bytearray)):
-                body_bytes = res
-        elif isinstance(b, (bytes, bytearray)):
-            body_bytes = b
-    body_str = (
-        body_bytes.decode("utf-8", errors="ignore").strip()
-        if isinstance(body_bytes, (bytes, bytearray))
-        else str(body_bytes).strip()
-    )
-    if "List-Unsubscribe=One-Click" not in body_str:
+    if body != b"List-Unsubscribe=One-Click":
         raise HTTPException(
             status_code=400,
             detail="Invalid POST body. Expected 'List-Unsubscribe=One-Click'.",
@@ -783,36 +974,19 @@ def rfc8058_one_click_unsubscribe(
         campaign = db.get(Campaign, campaign_id)
         if not (
             campaign
-            and any(
-                int(r.get("contact_id", -1)) == contact_id
-                for r in (campaign.recipient_snapshot or [])
-            )
+            and any(r.get("contact_id") == contact_id for r in (campaign.recipient_snapshot or []))
         ):
             raise HTTPException(status_code=404, detail="Recipient not found in campaign")
 
-    existing_suppression = db.scalar(
-        select(Suppression.id).where(Suppression.email_normalized == contact.email_normalized)
+    upsert_global_suppression(
+        db,
+        contact.email_normalized,
+        SuppressionReason.UNSUBSCRIBE,
+        source="rfc8058_one_click",
+        detail=f"campaign_id={campaign_id}",
     )
-    if existing_suppression is None:
-        db.add(
-            Suppression(
-                email_normalized=contact.email_normalized,
-                reason=SuppressionReason.UNSUBSCRIBE,
-                source="rfc8058_one_click",
-                detail=f"one_click_unsub for campaign {campaign_id}",
-            )
-        )
-
     event_key = f"unsubscribe:{campaign_id}:{contact_id}:rfc8058"
-    if db.scalar(select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)) is None:
-        db.add(
-            CampaignEvent(
-                event_key=event_key,
-                campaign_id=campaign_id,
-                event_type="unsubscribed",
-                detail="rfc8058_one_click_post",
-            )
-        )
+    record_unsubscribe_event(db, campaign_id, event_key, "rfc8058_one_click_post")
 
     audit(
         db,
@@ -863,9 +1037,11 @@ def verify_and_process_webhook(
         raise HTTPException(422, str(exc)) from exc
 
     event_key = f"webhook:{payload.event_id}"
-    existing_event = db.scalar(
-        select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)
-    )
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": event_key}
+        )
+    existing_event = db.scalar(select(CampaignEvent.id).where(CampaignEvent.event_key == event_key))
     if existing_event is not None:
         return {"status": "duplicate_ignored", "event_id": payload.event_id}
 
@@ -876,43 +1052,61 @@ def verify_and_process_webhook(
             "unsubscribe": SuppressionReason.UNSUBSCRIBE,
         }
         reason_enum = reason_map[payload.event_type]
-        existing_suppression = db.scalar(
-            select(Suppression.id).where(Suppression.email_normalized == address)
+        upsert_global_suppression(
+            db, address, reason_enum, source="provider_webhook", detail=payload.detail
         )
-        if existing_suppression is None:
-            db.add(
-                Suppression(
-                    email_normalized=address,
-                    reason=reason_enum,
-                    source="provider_webhook",
-                    detail=payload.detail,
-                )
-            )
 
     if payload.outbox_id is not None:
-        outbox = db.get(OutboxMessage, payload.outbox_id)
+        outbox = db.scalar(
+            select(OutboxMessage)
+            .where(
+                OutboxMessage.id == payload.outbox_id,
+                OutboxMessage.email_normalized == address,
+                OutboxMessage.provider == "mock",
+            )
+            .with_for_update()
+        )
+        if outbox is None or (
+            payload.campaign_id is not None and outbox.campaign_id != payload.campaign_id
+        ):
+            raise HTTPException(422, "Feedback references a different recipient or campaign")
         if outbox is not None:
             if payload.event_type in {"bounce", "complaint"}:
                 outbox.status = OutboxStatus.FAILED
                 outbox.last_error = f"provider_{payload.event_type}"
-            elif payload.event_type == "delivered":
+            elif payload.event_type == "delivered" and outbox.status not in (
+                OutboxStatus.FAILED,
+                OutboxStatus.BOUNCED,
+                OutboxStatus.COMPLAINED,
+            ):
                 outbox.status = OutboxStatus.DELIVERED
-            elif payload.event_type == "accepted":
+            elif payload.event_type == "accepted" and outbox.status not in (
+                OutboxStatus.DELIVERED,
+                OutboxStatus.FAILED,
+                OutboxStatus.BOUNCED,
+                OutboxStatus.COMPLAINED,
+            ):
                 outbox.status = OutboxStatus.ACCEPTED
+
+    campaign_id = payload.campaign_id
+    if campaign_id is None and payload.outbox_id is not None:
+        campaign_id = db.scalar(
+            select(OutboxMessage.campaign_id).where(OutboxMessage.id == payload.outbox_id)
+        )
 
     db.add(
         CampaignEvent(
             event_key=event_key,
-            campaign_id=payload.campaign_id or 0,
+            campaign_id=campaign_id,
             outbox_id=payload.outbox_id,
             event_type=payload.event_type,
-            detail=payload.detail or "provider webhook notification",
+            detail=(payload.detail or "provider webhook notification")[:300],
         )
     )
     audit(
         db,
         "webhooks.processed",
-        detail=f"event_id={payload.event_id};event_type={payload.event_type};email={address}",
+        detail=f"event_id={payload.event_id};event_type={payload.event_type}",
     )
     db.commit()
     return {"status": "processed", "event_id": payload.event_id}
@@ -920,7 +1114,9 @@ def verify_and_process_webhook(
 
 @app.post("/webhooks/provider", tags=["webhooks"])
 async def provider_webhook(request: Request, db: Session = Depends(get_db)) -> dict[str, str]:
-    raw_body = await request.body()
+    if settings.email_provider == "ses":
+        raise HTTPException(404, "Use the configured SNS endpoint for SES feedback")
+    raw_body = await bounded_body(request, MAX_WEBHOOK_BYTES)
     signature = request.headers.get("X-Provider-Signature") or request.headers.get(
         "X-Signature-SHA256"
     )
@@ -935,8 +1131,10 @@ async def aws_sns_webhook(request: Request, db: Session = Depends(get_db)) -> di
 
     Performs strict SSRF defense, dual-mode RSA signature verification, and sub-second suppression sync.
     """
-    raw_body = await request.body()
-    return process_sns_notification(raw_body, db)
+    raw_body = await bounded_body(request, MAX_WEBHOOK_BYTES)
+    from starlette.concurrency import run_in_threadpool
+
+    return await run_in_threadpool(process_sns_notification, raw_body, db)
 
 
 class ManualSuppressionInput(BaseModel):
@@ -945,8 +1143,22 @@ class ManualSuppressionInput(BaseModel):
 
 
 @app.get("/suppressions", tags=["suppression"])
-def list_suppressions(db: Session = Depends(get_db)) -> list[dict]:
-    rows = db.query(Suppression).order_by(Suppression.created_at.desc()).all()
+def list_suppressions(
+    q: str | None = None, limit: int | None = None, offset: int = 0, db: Session = Depends(get_db)
+) -> list[dict]:
+    page_size = min(max(1, limit or 200), 1000)
+    query = db.query(Suppression)
+    if q and q.strip():
+        pattern = f"%{q.strip()}%"
+        query = query.filter(
+            Suppression.email_normalized.ilike(pattern) | Suppression.source.ilike(pattern)
+        )
+    rows = (
+        query.order_by(Suppression.created_at.desc(), Suppression.id.desc())
+        .offset(max(0, offset))
+        .limit(page_size)
+        .all()
+    )
     return [
         {
             "email": row.email_normalized,
@@ -967,17 +1179,12 @@ def create_manual_suppression(
         address = normalize_email(payload.email)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+    upsert_global_suppression(
+        db, address, SuppressionReason.MANUAL, source="operator", detail=payload.detail
+    )
     row = db.scalar(select(Suppression).where(Suppression.email_normalized == address))
-    if row is None:
-        row = Suppression(
-            email_normalized=address,
-            reason=SuppressionReason.MANUAL,
-            source="operator",
-            detail=payload.detail,
-        )
-        db.add(row)
-        audit(db, "suppressions.created", detail="reason=manual")
-        db.commit()
+    audit(db, "suppressions.created", detail="reason=manual")
+    db.commit()
     return {"email": address, "reason": row.reason.value}
 
 
@@ -998,9 +1205,18 @@ def campaign_report_data(
     }
     counts["snapshot_recipients"] = len(campaign.recipient_snapshot or [])
     counts["queued"] = len(messages)
-    counts["accepted"] = counts[OutboxStatus.ACCEPTED.value] + counts[OutboxStatus.DELIVERED.value]
-    counts["delivered"] = counts[OutboxStatus.DELIVERED.value]
-    counts["pending"] = counts[OutboxStatus.PENDING.value] + counts[OutboxStatus.RETRY.value]
+    counts["accepted"] = sum(
+        bool(m.accepted_at) or m.status in (OutboxStatus.ACCEPTED, OutboxStatus.DELIVERED)
+        for m in messages
+    )
+    counts["delivered"] = sum(
+        bool(m.delivered_at) or m.status == OutboxStatus.DELIVERED for m in messages
+    )
+    counts["pending"] = (
+        counts[OutboxStatus.PENDING.value]
+        + counts[OutboxStatus.RETRY.value]
+        + counts[OutboxStatus.DISPATCHING.value]
+    )
     counts["failed"] = counts[OutboxStatus.FAILED.value]
     counts["suppressed"] = counts[OutboxStatus.SUPPRESSED.value]
     return campaign, messages, counts
@@ -1062,7 +1278,7 @@ def export_campaign(campaign_id: int, db: Session = Depends(get_db)) -> Streamin
 
 @app.post("/campaigns/{campaign_id}/pause", tags=["campaigns"])
 def pause_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
-    item = db.get(Campaign, campaign_id)
+    item = db.scalar(select(Campaign).where(Campaign.id == campaign_id).with_for_update())
     if item is None:
         raise HTTPException(404, "Campaign not found")
     if item.status != CampaignStatus.APPROVED:
@@ -1075,7 +1291,7 @@ def pause_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/campaigns/{campaign_id}/resume", tags=["campaigns"])
 def resume_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
-    item = db.get(Campaign, campaign_id)
+    item = db.scalar(select(Campaign).where(Campaign.id == campaign_id).with_for_update())
     if item is None:
         raise HTTPException(404, "Campaign not found")
     if item.status != CampaignStatus.PAUSED:
@@ -1088,7 +1304,7 @@ def resume_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
 
 @app.post("/campaigns/{campaign_id}/cancel", tags=["campaigns"])
 def cancel_campaign(campaign_id: int, db: Session = Depends(get_db)) -> dict:
-    item = db.get(Campaign, campaign_id)
+    item = db.scalar(select(Campaign).where(Campaign.id == campaign_id).with_for_update())
     if item is None:
         raise HTTPException(404, "Campaign not found")
     if item.status == CampaignStatus.CANCELLED:
@@ -1166,9 +1382,23 @@ def delete_template(template_id: int, db: Session = Depends(get_db)) -> dict[str
     item = db.get(EmailTemplate, template_id)
     if item is None:
         raise HTTPException(404, "Template not found")
-    db.delete(item)
-    audit(db, "templates.deleted", detail=f"template_id={template_id}")
-    db.commit()
+    referencing = (
+        db.scalar(select(func.count(Campaign.id)).where(Campaign.template_id == template_id)) or 0
+    )
+    if referencing:
+        raise HTTPException(
+            409,
+            f"Template is referenced by {referencing} campaign(s); cancel and remove them first",
+        )
+    try:
+        db.delete(item)
+        audit(db, "templates.deleted", detail=f"template_id={template_id}")
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            409, "Template is still referenced by campaign records and cannot be deleted"
+        ) from exc
     return {"status": "deleted"}
 
 
@@ -1208,17 +1438,24 @@ def system_alerts(db: Session = Depends(get_db)) -> dict:
 
     lagging_jobs = (
         db.scalar(
-            select(func.count(OutboxMessage.id)).where(
-                OutboxMessage.status.in_([OutboxStatus.PENDING, OutboxStatus.RETRY]),
+            select(func.count(OutboxMessage.id))
+            .outerjoin(Campaign, Campaign.id == OutboxMessage.campaign_id)
+            .where(
+                Campaign.id.is_(None) | (Campaign.status == CampaignStatus.APPROVED),
+                Campaign.scheduled_at.is_(None) | (Campaign.scheduled_at <= five_minutes_ago),
+                OutboxMessage.status.in_(
+                    [OutboxStatus.PENDING, OutboxStatus.RETRY, OutboxStatus.DISPATCHING]
+                ),
                 OutboxMessage.next_attempt_at < five_minutes_ago,
             )
         )
         or 0
     )
 
+    identity = func.count(func.distinct(func.coalesce(CampaignEvent.outbox_id, -CampaignEvent.id)))
     total_dispatched_24h = (
         db.scalar(
-            select(func.count(CampaignEvent.id)).where(
+            select(identity).where(
                 CampaignEvent.event_type.in_(["accepted", "delivered"]),
                 CampaignEvent.created_at >= one_day_ago,
             )
@@ -1228,7 +1465,7 @@ def system_alerts(db: Session = Depends(get_db)) -> dict:
 
     bounces_24h = (
         db.scalar(
-            select(func.count(CampaignEvent.id)).where(
+            select(identity).where(
                 CampaignEvent.event_type.in_(["bounce", "hard_bounce"]),
                 CampaignEvent.created_at >= one_day_ago,
             )
@@ -1238,7 +1475,7 @@ def system_alerts(db: Session = Depends(get_db)) -> dict:
 
     complaints_24h = (
         db.scalar(
-            select(func.count(CampaignEvent.id)).where(
+            select(identity).where(
                 CampaignEvent.event_type == "complaint",
                 CampaignEvent.created_at >= one_day_ago,
             )
@@ -1250,30 +1487,83 @@ def system_alerts(db: Session = Depends(get_db)) -> dict:
         round((bounces_24h / total_dispatched_24h) * 100, 2) if total_dispatched_24h > 0 else 0.0
     )
     complaint_rate_pct = (
-        round((complaints_24h / total_dispatched_24h) * 100, 2)
-        if total_dispatched_24h > 0
-        else 0.0
+        round((complaints_24h / total_dispatched_24h) * 100, 2) if total_dispatched_24h > 0 else 0.0
     )
 
     alerts = []
+    if settings.app_env == "production":
+        if settings.email_provider == "ses":
+            used = db.scalar(
+                select(func.count(DispatchAttempt.id)).where(
+                    DispatchAttempt.provider == "ses", DispatchAttempt.started_at > one_day_ago
+                )
+            )
+            if used >= settings.max_sends_per_day:
+                alerts.append(
+                    {
+                        "level": "warning",
+                        "code": "daily_send_limit",
+                        "message": "The rolling 24-hour send limit has been reached.",
+                    }
+                )
+        if not db.scalar(
+            select(WorkerHeartbeat.id).where(
+                WorkerHeartbeat.last_seen >= now - timedelta(minutes=2)
+            )
+        ):
+            alerts.append(
+                {
+                    "level": "critical",
+                    "code": "worker_offline",
+                    "message": "Worker heartbeat is overdue.",
+                }
+            )
+        delayed = db.scalar(
+            select(OutboxMessage.id)
+            .where(
+                OutboxMessage.provider == "ses",
+                OutboxMessage.status.in_(
+                    [OutboxStatus.DISPATCHING, OutboxStatus.UNCERTAIN, OutboxStatus.ACCEPTED]
+                ),
+                OutboxMessage.updated_at
+                < now - timedelta(seconds=settings.feedback_timeout_seconds),
+                OutboxMessage.feedback_at.is_(None),
+            )
+            .limit(1)
+        )
+        if delayed:
+            alerts.append(
+                {
+                    "level": "critical",
+                    "code": "ses_feedback_overdue",
+                    "message": "SES feedback is overdue. Live dispatch is on hold.",
+                }
+            )
     if lagging_jobs > 0:
-        alerts.append({
-            "level": "warning",
-            "code": "queue_lag",
-            "message": f"{lagging_jobs} outbox message(s) are overdue by > 5 minutes.",
-        })
-    if bounce_rate_pct > 5.0:
-        alerts.append({
-            "level": "critical",
-            "code": "high_bounce_rate",
-            "message": f"Bounce rate over past 24h is {bounce_rate_pct}% (exceeds 5.0% threshold).",
-        })
+        alerts.append(
+            {
+                "level": "warning",
+                "code": "queue_lag",
+                "message": f"{lagging_jobs} outbox message(s) are overdue by > 5 minutes.",
+            }
+        )
+    bounce_limit = 2.0 if settings.email_provider == "ses" else 5.0
+    if bounce_rate_pct > bounce_limit:
+        alerts.append(
+            {
+                "level": "critical",
+                "code": "high_bounce_rate",
+                "message": f"Bounce rate over past 24h is {bounce_rate_pct}% (exceeds {bounce_limit}% threshold).",
+            }
+        )
     if complaint_rate_pct > 0.1:
-        alerts.append({
-            "level": "critical",
-            "code": "high_complaint_rate",
-            "message": f"Complaint rate over past 24h is {complaint_rate_pct}% (exceeds 0.1% threshold).",
-        })
+        alerts.append(
+            {
+                "level": "critical",
+                "code": "high_complaint_rate",
+                "message": f"Complaint rate over past 24h is {complaint_rate_pct}% (exceeds 0.1% threshold).",
+            }
+        )
 
     cb_events = (
         db.execute(
@@ -1286,11 +1576,13 @@ def system_alerts(db: Session = Depends(get_db)) -> dict:
         .all()
     )
     for ev in cb_events:
-        alerts.append({
-            "level": "critical",
-            "code": "circuit_breaker_tripped",
-            "message": f"Circuit breaker tripped: {ev.detail}",
-        })
+        alerts.append(
+            {
+                "level": "critical",
+                "code": "circuit_breaker_tripped",
+                "message": f"Circuit breaker tripped: {ev.detail}",
+            }
+        )
 
     status = (
         "critical"

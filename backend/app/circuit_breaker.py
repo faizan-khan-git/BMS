@@ -37,25 +37,37 @@ class DeliverabilityCircuitBreaker:
         if not campaign:
             return {"status": "skipped", "reason": "campaign_not_found"}
         if campaign.status != CampaignStatus.APPROVED:
-            return {"status": "skipped", "reason": "campaign_not_approved", "current_status": campaign.status}
+            return {
+                "status": "skipped",
+                "reason": "campaign_not_approved",
+                "current_status": campaign.status,
+            }
 
         window_start = datetime.now(UTC) - timedelta(hours=window_hours)
-        rows = db.execute(
-            select(CampaignEvent.event_type, func.count(CampaignEvent.id))
-            .where(
-                CampaignEvent.campaign_id == campaign_id,
-                CampaignEvent.created_at >= window_start,
-            )
-            .group_by(CampaignEvent.event_type)
-        ).all()
-        counts: dict[str, int] = {event_type: count for event_type, count in rows}
+        db.flush()
 
-        sent = counts.get("accepted", 0) + counts.get("delivered", 0)
-        complaints = counts.get("complaint", 0)
-        hard_bounces = counts.get("hard_bounce", 0) + counts.get("bounce", 0)
+        def count_messages(*types):
+            identity = func.coalesce(CampaignEvent.outbox_id, -CampaignEvent.id)
+            return (
+                db.scalar(
+                    select(func.count(func.distinct(identity))).where(
+                        CampaignEvent.campaign_id == campaign_id,
+                        CampaignEvent.created_at >= window_start,
+                        CampaignEvent.event_type.in_(types),
+                    )
+                )
+                or 0
+            )
+
+        sent = count_messages("accepted", "delivered")
+        complaints = count_messages("complaint")
+        hard_bounces = count_messages("hard_bounce", "bounce")
 
         # 1. Absolute count safety trip (bypasses cold start minimum)
-        if complaints >= cls.ABSOLUTE_COMPLAINTS_LIMIT or hard_bounces >= cls.ABSOLUTE_BOUNCES_LIMIT:
+        if (
+            complaints >= cls.ABSOLUTE_COMPLAINTS_LIMIT
+            or hard_bounces >= cls.ABSOLUTE_BOUNCES_LIMIT
+        ):
             reason = (
                 f"Absolute hazard limit reached: complaints={complaints} (limit={cls.ABSOLUTE_COMPLAINTS_LIMIT}), "
                 f"hard_bounces={hard_bounces} (limit={cls.ABSOLUTE_BOUNCES_LIMIT})"
@@ -99,8 +111,9 @@ class DeliverabilityCircuitBreaker:
                 bounce_rate=bounce_rate,
             )
 
-        if bounce_rate > cls.HARD_BOUNCE_THRESHOLD:
-            reason = f"Hard bounce rate {bounce_rate * 100:.2f}% exceeds threshold {cls.HARD_BOUNCE_THRESHOLD * 100:.1f}%"
+        bounce_limit = 0.02 if campaign.provider == "ses" else cls.HARD_BOUNCE_THRESHOLD
+        if bounce_rate > bounce_limit:
+            reason = f"Hard bounce rate {bounce_rate * 100:.2f}% exceeds threshold {bounce_limit * 100:.1f}%"
             return cls.trip_campaign(
                 db,
                 campaign,

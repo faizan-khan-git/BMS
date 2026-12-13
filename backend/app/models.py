@@ -15,6 +15,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -53,6 +54,8 @@ class CampaignStatus(StrEnum):
 class OutboxStatus(StrEnum):
     PENDING = "pending"
     RETRY = "retry"
+    DISPATCHING = "dispatching"
+    UNCERTAIN = "uncertain"
     ACCEPTED = "accepted"
     DELIVERED = "delivered"
     FAILED = "failed"
@@ -91,7 +94,7 @@ class ConsentRecord(Base):
     __tablename__ = "consent_records"
     __table_args__ = (
         UniqueConstraint(
-            "contact_id", "source", "consented_at", "purpose", name="uq_consent_evidence"
+            "contact_id", "list_name", "source", "consented_at", "purpose", name="uq_consent_evidence"
         ),
         Index("ix_consent_contact_time", "contact_id", "consented_at"),
     )
@@ -100,6 +103,7 @@ class ConsentRecord(Base):
     contact_id: Mapped[int] = mapped_column(
         ForeignKey("contacts.id", ondelete="RESTRICT"), nullable=False
     )
+    list_name: Mapped[str] = mapped_column(String(100), default="default", server_default="default")
     source: Mapped[str] = mapped_column(String(300), nullable=False)
     consented_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     purpose: Mapped[str] = mapped_column(String(300), nullable=False)
@@ -192,6 +196,10 @@ class Campaign(Base):
     status: Mapped[CampaignStatus] = mapped_column(
         Enum(CampaignStatus, name="campaign_status"), default=CampaignStatus.DRAFT, nullable=False
     )
+    list_name: Mapped[str] = mapped_column(String(100), default="default", server_default="default")
+    operator_test: Mapped[bool] = mapped_column(default=False, server_default=false())
+    provider: Mapped[str] = mapped_column(String(8), default="mock", server_default="mock")
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     frozen_content: Mapped[dict[str, object] | None] = mapped_column(JSON)
     recipient_snapshot: Mapped[list[dict[str, object]] | None] = mapped_column(JSON)
     approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -251,6 +259,8 @@ class OutboxMessage(Base):
     __table_args__ = (
         UniqueConstraint("campaign_id", "email_normalized", name="uq_outbox_campaign_recipient"),
         Index("ix_outbox_ready", "status", "next_attempt_at"),
+        Index("ix_outbox_dispatching", "status", "updated_at"),
+        Index("uq_outbox_provider_id", "provider_message_id", unique=True),
         Index("ix_outbox_messages_email_normalized", "email_normalized"),
     )
 
@@ -264,6 +274,11 @@ class OutboxMessage(Base):
     status: Mapped[OutboxStatus] = mapped_column(
         Enum(OutboxStatus, name="outbox_status"), default=OutboxStatus.PENDING, nullable=False
     )
+    provider: Mapped[str] = mapped_column(String(8), default="mock", server_default="mock")
+    provider_message_id: Mapped[str | None] = mapped_column(String(255))
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    feedback_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     attempts: Mapped[int] = mapped_column(default=0, nullable=False)
     next_attempt_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
@@ -275,6 +290,22 @@ class OutboxMessage(Base):
     )
 
 
+class DispatchAttempt(Base):
+    __tablename__ = "dispatch_attempts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    outbox_id: Mapped[int] = mapped_column(ForeignKey("outbox_messages.id"), nullable=False)
+    provider: Mapped[str] = mapped_column(String(8), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+class WorkerHeartbeat(Base):
+    __tablename__ = "worker_heartbeat"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    last_seen: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class CampaignEvent(Base):
     __tablename__ = "campaign_events"
     __table_args__ = (
@@ -283,9 +314,10 @@ class CampaignEvent(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    hidden: Mapped[bool] = mapped_column(default=False, server_default=false())
     event_key: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
-    campaign_id: Mapped[int] = mapped_column(
-        ForeignKey("campaigns.id", ondelete="RESTRICT"), nullable=False
+    campaign_id: Mapped[int | None] = mapped_column(
+        ForeignKey("campaigns.id", ondelete="RESTRICT"), nullable=True
     )
     outbox_id: Mapped[int | None] = mapped_column(
         ForeignKey("outbox_messages.id", ondelete="RESTRICT")

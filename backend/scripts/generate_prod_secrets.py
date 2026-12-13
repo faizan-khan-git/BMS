@@ -8,6 +8,7 @@ Never check the generated ./secrets/*.txt files into version control!
 from __future__ import annotations
 
 import argparse
+import os
 import secrets
 import sys
 from pathlib import Path
@@ -18,49 +19,51 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.auth import generate_totp_secret, password_hash
 
 
-def generate_production_secrets(
-    output_dir: Path, operator_password: str | None = None
-) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Application secret key
-    secret_key = secrets.token_urlsafe(48)
-    (output_dir / "secret_key.txt").write_text(secret_key, encoding="utf-8")
-
-    # 2. Webhook signing secret
-    webhook_secret = secrets.token_urlsafe(48)
-    (output_dir / "webhook_signing_secret.txt").write_text(webhook_secret, encoding="utf-8")
-
-    # 3. Unsubscribe signing key
-    unsub_key = secrets.token_urlsafe(48)
-    (output_dir / "unsubscribe_signing_key.txt").write_text(unsub_key, encoding="utf-8")
-
-    # 4. Postgres database password & URL
-    db_password = secrets.token_urlsafe(24)
-    (output_dir / "postgres_password.txt").write_text(db_password, encoding="utf-8")
-    db_url = f"postgresql+psycopg://bms:{db_password}@postgres:5432/bms"
-    (output_dir / "database_url.txt").write_text(db_url, encoding="utf-8")
-
-    # 5. Operator TOTP MFA secret
-    totp_secret = generate_totp_secret()
-    (output_dir / "operator_totp_secret.txt").write_text(totp_secret, encoding="utf-8")
-
-    # 6. Operator password hash
-    plain_password = operator_password or secrets.token_urlsafe(20)
-    hashed = password_hash.hash(plain_password)
-    (output_dir / "operator_password_hash.txt").write_text(hashed, encoding="utf-8")
-
-    print(f"[OK] Production secrets generated in: {output_dir.resolve()}")
-    print("Files created:")
-    for f in output_dir.glob("*.txt"):
-        print(f"  - {f.name}")
-
+def generate_production_secrets(output_dir: Path, operator_password: str | None = None) -> None:
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if output_dir.is_symlink() or (
+        hasattr(os, "getuid") and output_dir.stat().st_uid != os.getuid()
+    ):
+        raise ValueError("Credential directory must be owned by the provisioning user")
+    password = operator_password or secrets.token_urlsafe(24)
+    db_password = secrets.token_urlsafe(32)
+    app_password = secrets.token_urlsafe(32)
+    values = {
+        "secret_key": secrets.token_urlsafe(48),
+        "webhook_signing_secret": secrets.token_urlsafe(48),
+        "unsubscribe_signing_key": secrets.token_urlsafe(48),
+        "postgres_password": db_password,
+        "database_url": f"postgresql+psycopg://bms_runtime:{app_password}@pgbouncer:6432/bms",
+        "userlist": f'"bms_runtime" "{app_password}"',
+        "operator_totp_secret": generate_totp_secret(),
+        "operator_password_hash": password_hash.hash(password),
+    }
     if not operator_password:
-        print("\n[IMPORTANT] Generated temporary operator password:")
-        print("  Username: operator")
-        print(f"  Password: {plain_password}")
-        print("  TOTP Secret: " + totp_secret)
-        print("Store these credentials in your password manager immediately!")
+        values["operator_initial_password"] = password
+    if any((output_dir / (name + ".txt")).exists() for name in values):
+        raise FileExistsError(
+            "Existing credentials found. Use an empty directory for initial provisioning."
+        )
+    # Individual files are bind-mounted for different, unprivileged container UIDs.
+    # The enclosing directory is accessible only to its owner on the host.
+    output_dir.chmod(0o700)
+    created = []
+    try:
+        for name, value in values.items():
+            target = output_dir / (name + ".txt")
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            created.append(target)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(value + "\n")
+            if name != "operator_initial_password":
+                target.chmod(0o444)
+    except Exception:
+        for target in created:
+            target.unlink()
+        raise
+    print(
+        f"Provisioned credentials in {output_dir.resolve()}. Enroll the operator using the protected files."
+    )
 
 
 def main() -> None:

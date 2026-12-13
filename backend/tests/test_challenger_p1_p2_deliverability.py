@@ -52,7 +52,12 @@ from app.models import (
     SuppressionReason,
     normalize_email,
 )
-from app.provider import AmazonSESProvider, MockEmailProvider, ProviderResult, get_email_provider
+from app.provider import (
+    AmazonSESProvider,
+    MockEmailProvider,
+    ProviderResult,
+    get_email_provider,
+)
 from app.suppression import make_unsubscribe_token
 from app.templates import build_rfc_compliant_mime
 from app.throttling import (
@@ -62,6 +67,8 @@ from app.throttling import (
 # ==============================================================================
 # 1. RFC 5322 & RFC 8058 MIME Parsing and Header Conformance
 # ==============================================================================
+
+TEST_UNSUB_TOKEN = "1.2." + "a" * 64
 
 def test_rfc5322_rfc8058_mime_structure_and_headers():
     """Verify MIME generation strictly complies with RFC 5322 and RFC 8058."""
@@ -117,8 +124,8 @@ def test_rfc5322_rfc8058_mime_structure_and_headers():
     decoded_text = part_text.get_payload(decode=True).decode("utf-8")
     decoded_html = part_html.get_payload(decode=True).decode("utf-8")
 
-    assert expected_unsub_url in decoded_text
-    assert expected_unsub_url in decoded_html
+    assert f"https://{domain}/unsubscribe/{token}" in decoded_text
+    assert f"https://{domain}/unsubscribe/{token}" in decoded_html
     assert "{{unsubscribe_url}}" not in decoded_text
     assert "{{unsubscribe_url}}" not in decoded_html
 
@@ -126,14 +133,14 @@ def test_rfc5322_rfc8058_mime_structure_and_headers():
     assert "List-Unsubscribe" in msg
     list_unsub = msg["List-Unsubscribe"]
     assert f"<{expected_unsub_url}>" in list_unsub
-    assert f"<mailto:unsubscribe@{domain}?subject=unsub_{token}>" in list_unsub
+    assert list_unsub.count("<") == 1
     assert msg["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
     # 3. RFC 5322 & Deliverability Headers
     assert msg["From"] == f'"{from_name}" <{from_addr}>'
     assert msg["To"] == to_addr
     assert msg["Subject"] == subject
-    assert msg["Auto-Submitted"] == "auto-generated"
+    assert msg.get("Auto-Submitted") is None
     assert msg["Precedence"] == "bulk"
     assert msg["Return-Path"] == f"<bounces@{custom_bounces}>"
     assert msg["Feedback-ID"] == f"campaign-99:template-12:bms:{domain}"
@@ -553,30 +560,30 @@ def test_ses_provider_client_error_classification_exhaustive():
     # 1. Throttles / Quota -> transient
     for code in ["TooManyRequestsException", "LimitExceededException", "ThrottlingException"]:
         p = AmazonSESProvider(client=MockErrorSESClient(code))
-        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
         assert res.status == "transient", f"Expected transient for {code}"
         assert f"throttled:{code}" in (res.error_detail or "")
 
     # 2. Account suspended / paused -> paused
     for code in ["AccountSuspendedException", "SendingPausedException", "AccountSendingPausedException"]:
         p = AmazonSESProvider(client=MockErrorSESClient(code))
-        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
         assert res.status == "paused", f"Expected paused for {code}"
         assert f"account_paused:{code}" in (res.error_detail or "")
 
     # 3. Hard bounce / Domain reject -> hard_bounce
-    for code in ["MessageRejected", "MailFromDomainNotVerifiedException"]:
+    for code, expected_status in [("MessageRejected", "failed"), ("MailFromDomainNotVerifiedException", "paused")]:
         p = AmazonSESProvider(client=MockErrorSESClient(code))
-        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
-        assert res.status == "hard_bounce", f"Expected hard_bounce for {code}"
+        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
+        assert res.status == expected_status
 
     # 4. Bad request / Invalid parameter -> failed
     for code in ["BadRequestException", "InvalidParameterValueException"]:
         p = AmazonSESProvider(client=MockErrorSESClient(code))
-        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+        res = p.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
         assert res.status == "failed", f"Expected failed for {code}"
 
     # 5. Unknown unclassified error -> transient fallback
     p_unknown = AmazonSESProvider(client=MockErrorSESClient("InternalServerError"))
-    res_unknown = p_unknown.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
-    assert res_unknown.status == "transient"
+    res_unknown = p_unknown.dispatch(email="a@b.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
+    assert res_unknown.status == "uncertain"

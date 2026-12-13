@@ -12,6 +12,7 @@ from typing import Any
 
 # Pre-compiled regex patterns for sensitive data
 EMAIL_REGEX = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+UNSUBSCRIBE_PATH = re.compile(r"(/(?:unsubscribe/one-click|unsubscribe)/)[^?\s/]+", re.IGNORECASE)
 COOKIE_REGEX = re.compile(r"bms_session=[A-Za-z0-9_\-]+", re.IGNORECASE)
 BEARER_REGEX = re.compile(r"Authorization:\s*(?:Bearer\s+)?[A-Za-z0-9_\-\.]+", re.IGNORECASE)
 SIGNATURE_REGEX = re.compile(
@@ -35,6 +36,7 @@ def redact_text(text: str) -> str:
     # Redact credentials and tokens
     text = JSON_SECRET_REGEX.sub(r'"\1": "[REDACTED]"', text)
     text = KEY_VALUE_SECRET_REGEX.sub(r"\1=[REDACTED]", text)
+    text = UNSUBSCRIBE_PATH.sub(r"\1[REDACTED]", text)
     text = COOKIE_REGEX.sub("bms_session=[REDACTED]", text)
     text = BEARER_REGEX.sub("Authorization: [REDACTED]", text)
     text = SIGNATURE_REGEX.sub(r"\1[REDACTED]", text)
@@ -71,6 +73,12 @@ def configure_logging(level: int = logging.INFO) -> None:
 
     # Configure root logger
     root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        # CLI processes (worker, scripts) have no handler configured by uvicorn.
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
+        root_logger.addHandler(handler)
+        root_logger.setLevel(level)
     if not any(isinstance(f, PIIRedactingFilter) for f in root_logger.filters):
         root_logger.addFilter(redacting_filter)
 
@@ -80,7 +88,13 @@ def configure_logging(level: int = logging.INFO) -> None:
             handler.addFilter(redacting_filter)
 
     # Attach specifically to uvicorn and sqlalchemy loggers
-    for logger_name in ("uvicorn", "uvicorn.access", "uvicorn.error", "sqlalchemy.engine", "alembic"):
+    for logger_name in (
+        "uvicorn",
+        "uvicorn.access",
+        "uvicorn.error",
+        "sqlalchemy.engine",
+        "alembic",
+    ):
         named_logger = logging.getLogger(logger_name)
         if not any(isinstance(f, PIIRedactingFilter) for f in named_logger.filters):
             named_logger.addFilter(redacting_filter)

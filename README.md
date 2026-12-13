@@ -4,40 +4,60 @@ Internal campaign operations tool for one developer/operator. It is designed onl
 
 ## Project status
 
-The local mock-only application includes operator login, consent-aware CSV intake, global suppression and unsubscribe handling, sanitized templates, campaign eligibility review and approval snapshots, a deterministic database outbox worker, reports, exports, and manual data deletion. The frontend production build and Python syntax compilation pass. Backend runtime/migration verification remains outstanding. Real email sending, provider webhooks, and paid services are disabled. Do not use this application to send real email.
+The application supports both a local mock provider and a production Amazon SES
+path. It includes operator login with optional TOTP MFA, consent-aware CSV
+intake, global suppression and unsubscribe handling, sanitized templates,
+campaign eligibility review and approval snapshots, a claimed/leased outbox
+worker, signed SNS event ingestion, reports, exports, and manual data deletion.
+
+The test suite includes PostgreSQL regression tests for foreign keys, enums, bulk
+enqueue SQL, claim exclusivity, and untagged provider events. The production
+Compose stack runs a migration job, the web service, and a dedicated worker.
+
+Real sending is enabled only by explicitly setting `EMAIL_PROVIDER=ses` with a
+verified domain, a configuration set, and AWS credentials from an instance role.
+The default remains `mock`; no email leaves the machine until you opt in.
 
 ## Stack
 
 - UI: React, TypeScript, Vite, Tailwind CSS
-- API: Python, FastAPI, Pydantic settings
-- Persistence: PostgreSQL via SQLAlchemy/Alembic (initial contact, consent, suppression, and import schema)
-- Jobs: PostgreSQL outbox with local mock worker; Redis is reserved for future job orchestration
-- Email: provider interface with local mock first; SES API/SMTP only in a later approved phase
-- Local orchestration: Docker Compose
+- API: Python 3.12, FastAPI, Pydantic settings
+- Persistence: PostgreSQL 16 via SQLAlchemy/Alembic, PgBouncer transaction pooling
+- Jobs: PostgreSQL outbox with claim/lease worker; Redis 7 for ISP token buckets
+- Email: provider interface with deterministic mock and Amazon SES v2
+- Delivery events: AWS SNS webhook with RSA signature verification and SSRF defense
+- Local orchestration: Docker Compose (dev dependencies) and `docker-compose.prod.yml`
 
-## Quick start
+## Quick start (Docker)
 
-Prerequisites: Git, Docker Desktop with Compose, Node.js LTS, and Python 3.12+.
+1. Start Docker Desktop.
+2. Generate secrets: `python backend/scripts/generate_prod_secrets.py --output-dir ./secrets`
+3. Enroll the generated TOTP secret in the operator's authenticator. The initial password is in the private provisioning directory.
+4. Start the local mock stack with `docker compose -f docker-compose.prod.yml -f docker-compose.local.yml up --build -d`.
+5. Open `http://localhost:8000` and sign in.
 
-1. Copy `.env.example` to `.env`. Keep `EMAIL_PROVIDER=mock`.
-2. Start local infrastructure: `docker compose up -d postgres redis`.
-3. API: `cd backend`; create/activate a virtual environment; `python -m pip install -e ".[dev]"`; `uvicorn app.main:app --reload --port 8000`.
-4. UI in a second terminal: `cd frontend`; `npm install`; `npm run dev`.
-5. Open the Vite URL (normally `http://localhost:5173`) and API docs at `http://localhost:8000/docs`.
+For the legacy host-based development flow, see [`SETUP_GUIDE.md`](SETUP_GUIDE.md).
 
-See [`SETUP_GUIDE.md`](SETUP_GUIDE.md) for local setup and [`WORKFLOW.md`](WORKFLOW.md) for operator safeguards.
+Production deployment, SES prerequisites, TLS, and the launch checklist are in
+[`DEPLOYMENT.md`](DEPLOYMENT.md). Apply migrations with
+`docker compose -f docker-compose.prod.yml run --rm migrate`.
 
-Apply database migrations from `backend` with `alembic upgrade head`. `/health` reports process liveness; `/ready` returns HTTP 503 when PostgreSQL is unavailable.
+`/health` reports process liveness; `/ready` returns HTTP 503 when PostgreSQL is
+unavailable and, in production, when Redis is unavailable.
 
-After applying migrations, run the local mock outbox worker from `backend` with `python -m app.worker`; use `--once` to process currently due jobs and exit. It cannot send email and requires `EMAIL_PROVIDER=mock`.
+Campaign reports are available in the operator dashboard. CSV exports are
+audited and protect spreadsheet cells that begin with formula characters.
 
-Campaign reports are available in the operator dashboard. CSV exports are audited and protect spreadsheet cells that begin with formula characters.
+See [`BACKUP_RESTORE.md`](BACKUP_RESTORE.md) for backup and restore drills.
+Contact and campaign event retention is manual with no automatic expiry.
+Operators can delete contacts and campaign event timelines in the dashboard;
+matching global suppression remains to block re-import.
 
-See [`BACKUP_RESTORE.md`](BACKUP_RESTORE.md) for a local database backup and isolated restore drill. Production startup validation requires `APP_ENV=production`, `DEBUG=false`, unique 32+ character `SECRET_KEY` and `UNSUBSCRIBE_SIGNING_KEY`, `OPERATOR_PASSWORD_HASH`, and `SECURE_COOKIES=true`; live provider support remains disabled.
-
-Contact and campaign event retention is manual with no automatic expiry. Operators can delete contacts and campaign event timelines in the dashboard; matching global suppression remains to block re-import.
-
-Operator access has no signup route. Before using `/auth/login`, set `OPERATOR_PASSWORD_HASH` to a hash produced by `pwdlib` (for example, from a local Python shell with `PasswordHash.recommended().hash("your password")`). Set `SECURE_COOKIES=true` behind HTTPS. The login response returns a CSRF token; send it as `X-CSRF-Token` on state-changing authenticated requests. The session cookie is HttpOnly and server-side session records expire after `SESSION_MAX_AGE_SECONDS`.
+Operator access has no signup route. Set `OPERATOR_PASSWORD_HASH` to a hash
+produced by `pwdlib`. Set `SECURE_COOKIES=true` behind HTTPS. The login response
+returns a CSRF token; send it as `X-CSRF-Token` on state-changing authenticated
+requests. The session cookie is HttpOnly and server-side session records expire
+after `SESSION_MAX_AGE_SECONDS`.
 
 ## Documentation
 

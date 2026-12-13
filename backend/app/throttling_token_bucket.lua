@@ -28,5 +28,5 @@ else
     local wait_time = needed / rate
     redis.call("HSET", key, "tokens", tokens, "last_updated", last_updated)
     redis.call("EXPIRE", key, 3600)
-    return {0, wait_time} -- {denied (0), wait_time_seconds}
+    return {0, tostring(wait_time)} -- {denied (0), wait_time_seconds}
 end

@@ -184,11 +184,20 @@ def test_security_audit_script():
     assert exit_code == 0
 
 
-def test_domain_dns_verification_tool():
-    from scripts.verify_domain_dns import analyze_dmarc, analyze_spf, run_domain_check
-
+def test_domain_dns_verification_tool(monkeypatch):
     # 1. Run full domain check
-    exit_code = run_domain_check("example.org")
+    from types import SimpleNamespace
+
+    from scripts import verify_domain_dns
+    from scripts.verify_domain_dns import analyze_dmarc, analyze_spf, run_domain_check
+    records = {"bounce.example.org": ["v=spf1 include:amazonses.com -all"],
+               "_dmarc.example.org": ["v=DMARC1; p=reject"],
+               "selector._domainkey.example.org": ["v=DKIM1; p=publickey"]}
+    monkeypatch.setattr(verify_domain_dns, "query_dns_txt", lambda name: records.get(name, []))
+    monkeypatch.setattr(verify_domain_dns.dns.resolver, "resolve",
+                        lambda *a, **kw: [SimpleNamespace(exchange="feedback-smtp.us-east-1.amazonses.com.")])
+    exit_code = run_domain_check("example.org", selectors=["selector"], mail_from="bounce.example.org")
+    assert run_domain_check("example.org", selectors=["missing"], mail_from="bounce.example.org") == 1
     assert exit_code == 0
 
     # 2. SPF analyzer tests
@@ -255,7 +264,7 @@ def test_pilot_audience_audit_tool(db):
         consent_purpose="pilot_launch",
         status=CampaignStatus.APPROVED,
         recipient_snapshot=[
-            {"contact_id": contact.id, "email": "pilot.user@example.org", "display_name": "Pilot User"}
+            {"contact_id": contact.id, "email": "pilot.user@example.org", "consent_record_id": consent.id}
         ],
     )
     db.add(campaign)

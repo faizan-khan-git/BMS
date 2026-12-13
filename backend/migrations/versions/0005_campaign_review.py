@@ -11,7 +11,6 @@ depends_on = None
 
 def upgrade() -> None:
     status = sa.Enum("DRAFT", "APPROVED", "PAUSED", "CANCELLED", name="campaign_status")
-    status.create(op.get_bind(), checkfirst=True)
     op.create_table(
         "campaigns",
         sa.Column("id", sa.Integer(), primary_key=True),

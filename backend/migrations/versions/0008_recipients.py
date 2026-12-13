@@ -1,5 +1,5 @@
 """normalize campaign recipients into relational table
-Revision ID: 0008_normalize_campaign_recipients
+Revision ID: 0008_recipients
 Revises: 0007_manual_retention
 Create Date: 2026-11-13 12:00:00.000000
 """
@@ -7,7 +7,7 @@ Create Date: 2026-11-13 12:00:00.000000
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0008_normalize_campaign_recipients"
+revision = "0008_recipients"
 down_revision = "0007_manual_retention"
 branch_labels = None
 depends_on = None
@@ -24,7 +24,7 @@ def upgrade() -> None:
     # 2. Create relational campaign_recipients junction table
     op.create_table(
         "campaign_recipients",
-        sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
+        sa.Column("id", sa.BigInteger().with_variant(sa.Integer(), "sqlite"), autoincrement=True, nullable=False),
         sa.Column("campaign_id", sa.Integer(), nullable=False),
         sa.Column("contact_id", sa.Integer(), nullable=True),
         sa.Column("email_normalized", sa.String(length=320), nullable=False),

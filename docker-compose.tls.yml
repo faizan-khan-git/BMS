@@ -1,0 +1,43 @@
+# ==============================================================================
+# Optional TLS overlay for the production stack.
+#
+# Usage:
+#   APP_DOMAIN=mail.example.com ACME_EMAIL=ops@example.com \
+#   PUBLIC_BASE_URL=https://mail.example.com \
+#   MAIL_FROM_ADDRESS=news@example.com MAIL_FROM_DOMAIN=bounces.example.com \
+#   docker compose -f docker-compose.prod.yml -f docker-compose.tls.yml up -d
+#
+# Caddy obtains and renews a Let's Encrypt certificate automatically. Point the
+# domain's A/AAAA record at this host and keep ports 80 and 443 reachable.
+#
+# AWS SNS requires a public HTTPS endpoint, so this overlay (or an equivalent
+# load balancer) is mandatory for real bounce/complaint ingestion.
+# ==============================================================================
+
+services:
+  caddy:
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      target: edge
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      APP_DOMAIN: "${APP_DOMAIN:?set APP_DOMAIN to the public hostname}"
+      ACME_EMAIL: "${ACME_EMAIL:?set ACME_EMAIL for Let's Encrypt notices}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      web:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+volumes:
+  caddy_data:
+  caddy_config:

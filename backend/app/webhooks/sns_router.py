@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
 from app.auth import audit, get_db
@@ -68,6 +70,15 @@ def process_sns_notification(raw_body: bytes, db: Session) -> dict[str, Any]:
     except Exception as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Expected an SNS envelope")
+    if (
+        settings.sns_topic_arn
+        or settings.app_env == "production"
+        or settings.email_provider == "ses"
+    ):
+        if not settings.sns_topic_arn or payload.get("TopicArn") != settings.sns_topic_arn:
+            raise HTTPException(403, "Unexpected SNS topic")
     msg_type = payload.get("Type")
     if not msg_type:
         raise HTTPException(status_code=400, detail="Missing SNS message Type")
@@ -82,7 +93,11 @@ def process_sns_notification(raw_body: bytes, db: Session) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # 2. Cryptographic Signature Verification
-    if not verify_sns_signature(payload):
+    try:
+        verified = verify_sns_signature(payload)
+    except httpx.HTTPError as exc:
+        raise HTTPException(503, "SNS certificate service unavailable") from exc
+    if not verified:
         audit(db, "webhooks.rejected", detail="invalid_sns_signature")
         db.commit()
         raise HTTPException(status_code=403, detail="Invalid AWS SNS cryptographic signature")
@@ -92,6 +107,17 @@ def process_sns_notification(raw_body: bytes, db: Session) -> dict[str, Any]:
         subscribe_url = payload.get("SubscribeURL", "")
         try:
             validate_subscribe_url(subscribe_url)
+            if settings.sns_topic_arn:
+                from urllib.parse import parse_qs, urlsplit
+
+                query = parse_qs(urlsplit(subscribe_url).query)
+                if (
+                    query.get("Action") != ["ConfirmSubscription"]
+                    or query.get("TopicArn") != [settings.sns_topic_arn]
+                    or not payload.get("Token")
+                    or query.get("Token") != [payload["Token"]]
+                ):
+                    raise ValueError("Subscription confirmation does not match the trusted topic")
         except ValueError as exc:
             audit(db, "webhooks.rejected", detail=f"invalid_subscribe_url:{exc}")
             db.commit()
@@ -109,13 +135,23 @@ def process_sns_notification(raw_body: bytes, db: Session) -> dict[str, Any]:
             try:
                 resp = httpx.get(subscribe_url, timeout=5.0, follow_redirects=False)
                 resp.raise_for_status()
-                audit(db, "sns.subscription_confirmed", detail=f"topic={topic_arn};status={resp.status_code}")
+                audit(
+                    db,
+                    "sns.subscription_confirmed",
+                    detail=f"topic={topic_arn};status={resp.status_code}",
+                )
                 db.commit()
                 return {"status": "confirmed", "mode": "live", "topic_arn": topic_arn}
             except Exception as exc:
-                audit(db, "sns.confirmation_failed", detail=f"topic={topic_arn};error={exc}")
+                audit(
+                    db,
+                    "sns.confirmation_failed",
+                    detail=f"topic={topic_arn};error={type(exc).__name__}",
+                )
                 db.commit()
-                raise HTTPException(status_code=502, detail=f"Subscription confirmation failed: {exc}") from exc
+                raise HTTPException(
+                    status_code=502, detail="Subscription confirmation failed"
+                ) from exc
 
     # 4. Handle UnsubscribeConfirmation
     if msg_type == "UnsubscribeConfirmation":
@@ -137,183 +173,123 @@ def process_sns_notification(raw_body: bytes, db: Session) -> dict[str, Any]:
         else:
             message = {}
 
+        if not isinstance(message, dict) or not isinstance(message.get("mail", {}), dict):
+            raise HTTPException(400, "Invalid SES notification")
         event_type = message.get("eventType") or message.get("notificationType") or "unknown"
         mail = message.get("mail", {})
         tags = mail.get("tags", {})
         campaign_id = _extract_ses_tag(tags, "campaign_id")
         outbox_id = _extract_ses_tag(tags, "outbox_id")
-        sns_message_id = payload.get("MessageId", "unknown")
-
-        processed_count = 0
-
-        # A. Bounce Event (Hard vs Soft)
+        sns_id = payload.get("MessageId")
+        if not isinstance(sns_id, str) or not sns_id or len(sns_id) > 128:
+            raise HTTPException(400, "Invalid SNS message identifier")
+        provider_id = mail.get("messageId")
+        recipients = mail.get("destination", [])
+        kind, state, reason = "", None, None
+        detail = ""
         if event_type == "Bounce":
-            bounce_info = message.get("bounce", {})
-            bounce_type = bounce_info.get("bounceType", "Permanent")
-            bounced_recipients = bounce_info.get("bouncedRecipients", [])
-            recipient_emails = [
-                r.get("emailAddress") for r in bounced_recipients if r.get("emailAddress")
-            ]
-            if not recipient_emails and mail.get("destination"):
-                recipient_emails = mail["destination"]
-
-            diag_code = None
-            if bounced_recipients:
-                diag_code = bounced_recipients[0].get("diagnosticCode")
-            if not diag_code:
-                diag_code = bounce_info.get("bounceSubType", "Permanent Bounce")
-
-            for email in recipient_emails:
-                event_key = f"sns:bounce:{sns_message_id}:{email}"
-                existing_event = db.scalar(
-                    select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)
-                )
-                if existing_event is not None:
-                    continue
-
-                if bounce_type == "Permanent":
-                    # Hard Bounce: immediate global suppression and status sync
-                    norm_email = upsert_global_suppression(
-                        db,
-                        email=email,
-                        reason=SuppressionReason.HARD_BOUNCE,
-                        source="aws_sns",
-                        detail=diag_code,
-                    )
-                    synchronize_recipient_state(
-                        db,
-                        email_normalized=norm_email,
-                        new_status="bounced",
-                        campaign_id=campaign_id,
-                        outbox_id=outbox_id,
-                        error_detail=diag_code,
-                    )
-                    db.add(
-                        CampaignEvent(
-                            event_key=event_key,
-                            campaign_id=campaign_id or 0,
-                            outbox_id=outbox_id,
-                            event_type="hard_bounce",
-                            detail=diag_code,
-                        )
-                    )
-                    processed_count += 1
-                    # Evaluate circuit breaker if campaign_id is available
-                    if campaign_id:
-                        DeliverabilityCircuitBreaker.evaluate_campaign(db, campaign_id=campaign_id)
-                else:
-                    # Transient Soft Bounce: do NOT suppress globally
-                    db.add(
-                        CampaignEvent(
-                            event_key=event_key,
-                            campaign_id=campaign_id or 0,
-                            outbox_id=outbox_id,
-                            event_type="soft_bounce",
-                            detail=diag_code,
-                        )
-                    )
-                    if outbox_id is not None:
-                        outbox = db.get(OutboxMessage, outbox_id)
-                        if outbox and outbox.status in (OutboxStatus.PENDING, OutboxStatus.ACCEPTED):
-                            outbox.attempts += 1
-                            if outbox.attempts < 3:
-                                outbox.status = OutboxStatus.RETRY
-                                outbox.last_error = diag_code or "transient_bounce"
-                            else:
-                                outbox.status = OutboxStatus.FAILED
-                                outbox.last_error = diag_code or "max_retries_exceeded"
-                    processed_count += 1
-
-        # B. Complaint Event (Spam Feedback Loop)
+            bounce = message.get("bounce", {})
+            entries = bounce.get("bouncedRecipients", [])
+            recipients = [r["emailAddress"] for r in entries if r.get("emailAddress")] or recipients
+            detail = (entries[0].get("diagnosticCode") if entries else None) or bounce.get(
+                "bounceSubType", "bounce"
+            )
+            if bounce.get("bounceType") == "Permanent":
+                kind, state, reason = "hard_bounce", "bounced", SuppressionReason.HARD_BOUNCE
+            else:
+                kind, state = "soft_bounce", "failed"
         elif event_type == "Complaint":
-            complaint_info = message.get("complaint", {})
-            complained_recipients = complaint_info.get("complainedRecipients", [])
-            recipient_emails = [
-                r.get("emailAddress") for r in complained_recipients if r.get("emailAddress")
-            ]
-            if not recipient_emails and mail.get("destination"):
-                recipient_emails = mail["destination"]
-
-            feedback_type = complaint_info.get("complaintFeedbackType", "abuse")
-            detail_str = f"Spam complaint: {feedback_type}"
-
-            for email in recipient_emails:
-                event_key = f"sns:complaint:{sns_message_id}:{email}"
-                existing_event = db.scalar(
-                    select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)
-                )
-                if existing_event is not None:
-                    continue
-
-                norm_email = upsert_global_suppression(
-                    db,
-                    email=email,
-                    reason=SuppressionReason.COMPLAINT,
-                    source="aws_sns",
-                    detail=detail_str,
-                )
-                synchronize_recipient_state(
-                    db,
-                    email_normalized=norm_email,
-                    new_status="complained",
-                    campaign_id=campaign_id,
-                    outbox_id=outbox_id,
-                    error_detail=detail_str,
-                )
-                db.add(
-                    CampaignEvent(
-                        event_key=event_key,
-                        campaign_id=campaign_id or 0,
-                        outbox_id=outbox_id,
-                        event_type="complaint",
-                        detail=detail_str,
-                    )
-                )
-                processed_count += 1
-                if campaign_id:
-                    DeliverabilityCircuitBreaker.evaluate_campaign(db, campaign_id=campaign_id)
-
-        # C. Delivery Event
+            complaint = message.get("complaint", {})
+            recipients = [
+                r["emailAddress"]
+                for r in complaint.get("complainedRecipients", [])
+                if r.get("emailAddress")
+            ] or recipients
+            detail = "Spam complaint: " + str(complaint.get("complaintFeedbackType", "abuse"))
+            kind, state, reason = "complaint", "complained", SuppressionReason.COMPLAINT
         elif event_type == "Delivery":
-            delivery_info = message.get("delivery", {})
-            recipient_emails = delivery_info.get("recipients", mail.get("destination", []))
-            for email in recipient_emails:
-                event_key = f"sns:delivery:{sns_message_id}:{email}"
-                existing_event = db.scalar(
-                    select(CampaignEvent.id).where(CampaignEvent.event_key == event_key)
+            recipients = message.get("delivery", {}).get("recipients") or recipients
+            kind, state = "delivered", "delivered"
+        elif event_type == "Send":
+            kind, state = "accepted", "accepted"
+        elif event_type in {"Reject", "Rendering Failure"}:
+            kind, state = "failed", "failed"
+            detail = event_type
+        elif event_type == "DeliveryDelay":
+            kind = "delivery_delay"
+        event_provider = "ses" if settings.sns_topic_arn or settings.app_env == "production" else settings.email_provider
+        processed_count = 0
+        for email in recipients if kind else []:
+            try:
+                address = normalize_email(email)
+            except (ValueError, TypeError):
+                continue
+            query = select(OutboxMessage).where(
+                OutboxMessage.email_normalized == address,
+                OutboxMessage.provider == event_provider,
+            )
+            if outbox_id is not None:
+                query = query.where(OutboxMessage.id == outbox_id)
+            elif provider_id:
+                query = query.where(OutboxMessage.provider_message_id == provider_id)
+            elif event_provider == "ses" or campaign_id is None:
+                query = query.where(False)
+            if campaign_id is not None:
+                query = query.where(OutboxMessage.campaign_id == campaign_id)
+            job = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+            if (
+                job
+                and event_provider == "ses"
+                and (
+                    not provider_id
+                    or job.status in (OutboxStatus.PENDING, OutboxStatus.SUPPRESSED)
+                    or job.provider_message_id not in (None, provider_id)
                 )
-                if existing_event is not None:
-                    continue
-
-                try:
-                    norm_email = normalize_email(email)
-                except ValueError:
-                    norm_email = email.strip().lower()
-
-                synchronize_recipient_state(
-                    db,
-                    email_normalized=norm_email,
-                    new_status="delivered",
-                    campaign_id=campaign_id,
-                    outbox_id=outbox_id,
+            ):
+                job = None
+            prefix = "sns:" + event_type.lower() + ":"
+            digest = hashlib.sha256((sns_id + ":" + address).encode()).hexdigest()
+            key = prefix + digest
+            old_key = prefix + sns_id + ":" + email
+            if db.scalar(select(CampaignEvent.id).where(CampaignEvent.event_key == old_key)):
+                continue
+            insert = (
+                postgresql.insert if db.get_bind().dialect.name == "postgresql" else sqlite.insert
+            )
+            stmt = insert(CampaignEvent).values(
+                event_key=key,
+                campaign_id=job.campaign_id if job else None,
+                outbox_id=job.id if job else None,
+                event_type=kind,
+                detail=str(detail)[:300],
+            )
+            if not db.scalar(
+                stmt.on_conflict_do_nothing(index_elements=["event_key"]).returning(
+                    CampaignEvent.id
                 )
-                db.add(
-                    CampaignEvent(
-                        event_key=event_key,
-                        campaign_id=campaign_id or 0,
-                        outbox_id=outbox_id,
-                        event_type="delivered",
-                        detail="SES delivery successful",
+            ):
+                continue
+            if reason:
+                upsert_global_suppression(
+                    db, address, reason, source="aws_sns", detail=str(detail)[:300]
+                )
+            if job:
+                if provider_id:
+                    job.provider_message_id = provider_id
+                    db.flush()
+                if state:
+                    synchronize_recipient_state(
+                        db, address, state, job.campaign_id, job.id, str(detail)
                     )
-                )
-                processed_count += 1
-
-        db.commit()
+                if reason:
+                    DeliverabilityCircuitBreaker.evaluate_campaign(db, campaign_id=job.campaign_id)
+            processed_count += 1
         audit(
             db,
             "sns.notification_processed",
             detail=f"event_type={event_type};campaign_id={campaign_id};processed={processed_count}",
         )
+        db.commit()
         return {
             "status": "processed",
             "event_type": event_type,

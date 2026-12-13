@@ -1,14 +1,14 @@
 """add bounced and complained to outbox_status enum and add index on outbox_messages.email_normalized
 
-Revision ID: 0009_outbox_bounce_complaint_status
-Revises: 0008_normalize_campaign_recipients
+Revision ID: 0009_outbox_status
+Revises: 0008_recipients
 Create Date: 2026-11-14 10:00:00.000000
 """
 
 from alembic import op
 
-revision = "0009_outbox_bounce_complaint_status"
-down_revision = "0008_normalize_campaign_recipients"
+revision = "0009_outbox_status"
+down_revision = "0008_recipients"
 branch_labels = None
 depends_on = None
 

@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import lru_cache
 from typing import Any, Protocol
 
 from app.settings import settings
@@ -23,7 +26,9 @@ logger = logging.getLogger(__name__)
 class ProviderResult:
     """Outcome of an attempted delivery dispatch."""
 
-    status: str  # "delivered", "accepted", "transient", "hard_bounce", "complaint", "paused", "failed"
+    status: (
+        str  # "delivered", "accepted", "transient", "hard_bounce", "complaint", "paused", "failed"
+    )
     provider_message_id: str
     error_detail: str | None = None
 
@@ -45,8 +50,7 @@ class EmailProvider(Protocol):
         from_address: str | None = None,
         template_id: int | None = None,
         **kwargs: Any,
-    ) -> ProviderResult:
-        ...
+    ) -> ProviderResult: ...
 
 
 class MockEmailProvider:
@@ -127,7 +131,7 @@ class AmazonSESProvider:
 
         boto_config = Config(
             region_name=getattr(settings, "aws_region", "us-east-1"),
-            retries={"max_attempts": 3, "mode": "adaptive"},
+            retries={"total_max_attempts": 1, "mode": "standard"},
             max_pool_connections=max(
                 25, getattr(settings, "db_pool_size", 10) + getattr(settings, "db_max_overflow", 15)
             ),
@@ -149,6 +153,24 @@ class AmazonSESProvider:
                 client_kwargs["aws_session_token"] = settings.aws_session_token
 
         self.client = boto3.client(**client_kwargs)
+
+    def account_limits(self):
+        if time.monotonic() >= getattr(self, "_quota_expires", 0):
+            observed = datetime.now(UTC)
+            account = self.client.get_account()
+            quota = account.get("SendQuota", {})
+            self._limits = None
+            if account.get("ProductionAccessEnabled") and account.get("SendingEnabled"):
+                daily = int(quota["Max24HourSend"])
+                daily = daily if daily >= 0 else settings.max_sends_per_day
+                self._limits = (
+                    int(quota["MaxSendRate"]),
+                    daily,
+                    max(0, daily - int(quota["SentLast24Hours"])),
+                    observed,
+                )
+            self._quota_expires = time.monotonic() + 15
+        return self._limits
 
     def dispatch(
         self,
@@ -176,19 +198,35 @@ class AmazonSESProvider:
         )
 
         # 1. Assemble RFC 5322 & RFC 8058 compliant MIME byte payload
-        raw_mime = build_rfc_compliant_mime(
-            from_name=sender_name,
-            from_address=sender_email,
-            to_address=email,
-            subject=subject,
-            html_body=html_body,
-            text_body=text_body,
-            unsubscribe_token=unsubscribe_token,
-            domain=sender_domain,
-            campaign_id=campaign_id,
-            template_id=template_id,
-            custom_mail_from_domain=custom_mail_from,
-        )
+        try:
+            raw_mime = build_rfc_compliant_mime(
+                from_name=sender_name,
+                from_address=sender_email,
+                to_address=email,
+                subject=subject,
+                html_body=html_body,
+                text_body=text_body,
+                unsubscribe_token=unsubscribe_token,
+                domain=sender_domain,
+                campaign_id=campaign_id,
+                template_id=template_id,
+                mailing_address=kwargs.get("mailing_address", ""),
+                custom_mail_from_domain=custom_mail_from,
+                base_url=getattr(settings, "public_base_url", None),
+                reply_to=getattr(settings, "reply_to_address", None),
+            )
+        except Exception as exc:
+            logger.error(
+                "mime_build_failed: type=%s detail=%s outbox_id=%d",
+                type(exc).__name__,
+                str(exc),
+                outbox_id,
+            )
+            return ProviderResult(
+                status="failed",
+                provider_message_id="",
+                error_detail=f"mime_build_failed:{type(exc).__name__}",
+            )
 
         # 2. Prepare SES v2 send_email request
         send_kwargs: dict[str, Any] = {
@@ -208,7 +246,7 @@ class AmazonSESProvider:
         # 3. Execute SES API call with comprehensive error classification
         try:
             response = self.client.send_email(**send_kwargs)
-            message_id = response.get("MessageId", f"ses-{campaign_id}-{outbox_id}")
+            message_id = response["MessageId"]
             return ProviderResult(status="accepted", provider_message_id=message_id)
 
         except Exception as e:
@@ -216,17 +254,19 @@ class AmazonSESProvider:
             response_dict = getattr(e, "response", {}) or {}
             error_dict = response_dict.get("Error", {})
             error_code = error_dict.get("Code", type(e).__name__)
-            error_message = error_dict.get("Message", str(e))
 
             logger.error(
-                "ses_dispatch_failed: code=%s message=%s outbox_id=%d",
+                "ses_dispatch_failed: code=%s outbox_id=%d",
                 error_code,
-                error_message,
                 outbox_id,
             )
 
             # A. Throttles / AWS Quota exceeded -> Transient retry
-            if error_code in {"TooManyRequestsException", "LimitExceededException", "ThrottlingException"}:
+            if error_code in {
+                "TooManyRequestsException",
+                "LimitExceededException",
+                "ThrottlingException",
+            }:
                 return ProviderResult(
                     status="transient",
                     provider_message_id="",
@@ -235,6 +275,9 @@ class AmazonSESProvider:
 
             # B. Account or sending paused -> Operational halt
             if error_code in {
+                "MailFromDomainNotVerifiedException",
+                "ConfigurationSetDoesNotExistException",
+                "AccessDeniedException",
                 "AccountSuspendedException",
                 "SendingPausedException",
                 "AccountSendingPausedException",
@@ -246,11 +289,11 @@ class AmazonSESProvider:
                 )
 
             # C. Recipient or domain hard rejection -> Hard bounce suppression
-            if error_code in {"MessageRejected", "MailFromDomainNotVerifiedException"}:
+            if error_code == "MessageRejected":
                 return ProviderResult(
-                    status="hard_bounce",
+                    status="failed",
                     provider_message_id="",
-                    error_detail=f"rejected:{error_message}",
+                    error_detail=f"rejected:{error_code}",
                 )
 
             # D. Client error / payload malformed -> Failed
@@ -258,23 +301,22 @@ class AmazonSESProvider:
                 return ProviderResult(
                     status="failed",
                     provider_message_id="",
-                    error_detail=f"bad_request:{error_message}",
+                    error_detail=f"bad_request:{error_code}",
                 )
 
             # Default fallback for other errors
             return ProviderResult(
-                status="transient",
+                status="uncertain",
                 provider_message_id="",
-                error_detail=f"{error_code}:{error_message}",
+                error_detail=f"submission_unconfirmed:{error_code}",
             )
 
 
+@lru_cache(maxsize=2)
 def get_email_provider(name: str = "mock") -> EmailProvider:
     """Factory returning the configured email provider."""
     if name == "mock":
         return MockEmailProvider()
     if name == "ses":
         return AmazonSESProvider()
-    raise RuntimeError(
-        f"Provider '{name}' is not supported. Supported: 'mock', 'ses'."
-    )
+    raise RuntimeError(f"Provider '{name}' is not supported. Supported: 'mock', 'ses'.")

@@ -61,6 +61,8 @@ from app.worker import enqueue_campaign, process_one
 
 
 def run_staging_drill() -> dict[str, object]:
+    if settings.email_provider != "mock":
+        raise RuntimeError("Staging drills require EMAIL_PROVIDER=mock")
     results: dict[str, object] = {}
     print("=" * 70)
     print("BULK MAIL MANAGEMENT SYSTEM - STAGING END-TO-END DRILL")

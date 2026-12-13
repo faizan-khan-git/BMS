@@ -13,7 +13,6 @@ def upgrade() -> None:
     status = sa.Enum(
         "PENDING", "RETRY", "ACCEPTED", "DELIVERED", "FAILED", "SUPPRESSED", name="outbox_status"
     )
-    status.create(op.get_bind(), checkfirst=True)
     op.create_table(
         "outbox_messages",
         sa.Column("id", sa.Integer(), primary_key=True),

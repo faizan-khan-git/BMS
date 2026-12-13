@@ -1,0 +1,29 @@
+FROM edoburu/pgbouncer:v1.26.1-p0 AS pooler
+USER root
+RUN apk upgrade --no-cache
+USER postgres
+
+FROM postgres:16-alpine AS database
+# The official entrypoint uses gosu only to drop privileges before starting postgres.
+RUN apk upgrade --no-cache && apk add --no-cache su-exec && \
+    sed -i 's/exec gosu postgres/exec su-exec postgres/g' \
+        /usr/local/bin/docker-entrypoint.sh /usr/local/bin/docker-ensure-initdb.sh && \
+    rm /usr/local/bin/gosu
+
+FROM redis:7-alpine AS cache
+RUN apk upgrade --no-cache
+
+# Pin the upstream Smallstep revision that supports go-jose v4.
+FROM golang:1.27.5-alpine AS edge-builder
+WORKDIR /build
+RUN go mod init bms.local/edge && \
+    go get github.com/caddyserver/caddy/v2/cmd/caddy@v2.11.9 \
+      github.com/smallstep/certificates@v0.30.3-0.20261210113939-a4f00d0ba02b \
+      go.step.sm/crypto@v0.94.0 github.com/klauspost/compress@v1.20.5 golang.org/x/net@v0.65.0 \
+      go.opentelemetry.io/otel/sdk@v1.48.0 go.opentelemetry.io/otel/sdk/log@v1.48.0 && \
+    CGO_ENABLED=0 go build -p 4 -trimpath -ldflags="-s -w" -o /out/caddy github.com/caddyserver/caddy/v2/cmd/caddy && \
+    go clean -cache -modcache
+
+FROM caddy:2.11.9-alpine AS edge
+RUN apk upgrade --no-cache
+COPY --from=edge-builder /out/caddy /usr/bin/caddy

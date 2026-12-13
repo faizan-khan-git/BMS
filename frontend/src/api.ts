@@ -19,6 +19,9 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
+    if (response.status === 401 && typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("bms:unauthorized"));
+    }
     throw new ApiError(body.detail || `Request failed (${response.status})`, response.status);
   }
   if (response.status === 204) return undefined as T;

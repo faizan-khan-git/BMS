@@ -4,39 +4,75 @@
 # Hardening characteristics:
 # 1. Zero external network exposure for Postgres and Redis (isolated bridge).
 # 2. Sensitive keys injected via standard Docker secrets files into /run/secrets/.
-# 3. Read-only application filesystem with tmpfs where appropriate.
-# 4. Strict health checks and graceful restart policies.
+# 3. Dedicated migrate job, web process, and outbox worker.
+# 4. Strict readiness health checks and graceful restart policies.
+#
+# Required environment for `docker compose -f docker-compose.prod.yml up`:
+#   PUBLIC_BASE_URL=https://mail.example.com
+#   MAIL_FROM_ADDRESS=news@example.com
+#   MAIL_FROM_DOMAIN=bounces.example.com
+#   EMAIL_PROVIDER=mock|ses
+#   SES_CONFIGURATION_SET=<name>   (required when EMAIL_PROVIDER=ses)
 # ==============================================================================
 
+x-app-environment: &app-environment
+  APP_ENV: production
+  DEBUG: "false"
+  SECURE_COOKIES: "true"
+  SECRET_KEY_FILE: /run/secrets/secret_key
+  WEBHOOK_SIGNING_SECRET_FILE: /run/secrets/webhook_signing_secret
+  UNSUBSCRIBE_SIGNING_KEY_FILE: /run/secrets/unsubscribe_signing_key
+  OPERATOR_PASSWORD_HASH_FILE: /run/secrets/operator_password_hash
+  OPERATOR_TOTP_SECRET_FILE: /run/secrets/operator_totp_secret
+  DATABASE_URL_FILE: /run/secrets/database_url
+  REDIS_URL: redis://redis:6379/0
+  EMAIL_PROVIDER: "${EMAIL_PROVIDER:-mock}"
+  PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://localhost:8000}"
+  MAIL_FROM_NAME: "${MAIL_FROM_NAME:-Bulk Mail Manager}"
+  MAIL_FROM_ADDRESS: "${MAIL_FROM_ADDRESS:-operator@example.test}"
+  MAIL_FROM_DOMAIN: "${MAIL_FROM_DOMAIN:-bounces.example.test}"
+  CUSTOM_MAIL_FROM_DOMAIN: "${CUSTOM_MAIL_FROM_DOMAIN:-}"
+  UNSUBSCRIBE_MAILTO: "${UNSUBSCRIBE_MAILTO:-}"
+  REPLY_TO_ADDRESS: "${REPLY_TO_ADDRESS:-}"
+  SES_CONFIGURATION_SET: "${SES_CONFIGURATION_SET:-}"
+  SNS_TOPIC_ARN: "${SNS_TOPIC_ARN:-}"
+  OPERATOR_TEST_ADDRESS: "${OPERATOR_TEST_ADDRESS:-}"
+  MAX_SENDS_PER_SECOND: "${MAX_SENDS_PER_SECOND:-1}"
+  MAX_SENDS_PER_DAY: "${MAX_SENDS_PER_DAY:-200}"
+  FEEDBACK_TIMEOUT_SECONDS: "${FEEDBACK_TIMEOUT_SECONDS:-900}"
+  SES_IP_POOL: "${SES_IP_POOL:-}"
+  AWS_REGION: "${AWS_REGION:-us-east-1}"
+  MAX_SENDS_PER_MINUTE: "${MAX_SENDS_PER_MINUTE:-1000}"
+  MAX_CAMPAIGN_RECIPIENTS: "${MAX_CAMPAIGN_RECIPIENTS:-50000}"
+  DISPATCH_STALE_SECONDS: "${DISPATCH_STALE_SECONDS:-300}"
+  DB_POOL_SIZE: "${DB_POOL_SIZE:-10}"
+  DB_MAX_OVERFLOW: "${DB_MAX_OVERFLOW:-15}"
+  DB_POOL_RECYCLE: "${DB_POOL_RECYCLE:-1800}"
+  DB_POOL_TIMEOUT: "${DB_POOL_TIMEOUT:-30}"
+
+x-app-secrets: &app-secrets
+  - secret_key
+  - webhook_signing_secret
+  - unsubscribe_signing_key
+  - operator_password_hash
+  - operator_totp_secret
+  - database_url
+
+x-app-hardening: &app-hardening
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+
 services:
-  web:
+  migrate:
     build:
       context: .
       dockerfile: Dockerfile
-    image: bms:production
-    restart: unless-stopped
-    ports:
-      - "127.0.0.1:8000:8000"
-    environment:
-      APP_ENV: production
-      DEBUG: "false"
-      SECURE_COOKIES: "true"
-      SECRET_KEY_FILE: /run/secrets/secret_key
-      WEBHOOK_SIGNING_SECRET_FILE: /run/secrets/webhook_signing_secret
-      UNSUBSCRIBE_SIGNING_KEY_FILE: /run/secrets/unsubscribe_signing_key
-      OPERATOR_PASSWORD_HASH_FILE: /run/secrets/operator_password_hash
-      OPERATOR_TOTP_SECRET_FILE: /run/secrets/operator_totp_secret
-      DATABASE_URL_FILE: /run/secrets/database_url
-      REDIS_URL: redis://redis:6379/0
-      EMAIL_PROVIDER: mock
-      MAIL_FROM_NAME: "Bulk Mail Manager"
-      MAIL_FROM_ADDRESS: "operator@example.test"
-      MAX_SENDS_PER_MINUTE: "1000"
-      MAX_CAMPAIGN_RECIPIENTS: "50000"
-      DB_POOL_SIZE: "10"
-      DB_MAX_OVERFLOW: "15"
-      DB_POOL_RECYCLE: "1800"
-      DB_POOL_TIMEOUT: "30"
+    image: ${BMS_IMAGE:-bms:production}
+    restart: "no"
+    command: ["python", "scripts/migrate_compose.py"]
+    environment: *app-environment
     secrets:
       - secret_key
       - webhook_signing_secret
@@ -44,7 +80,53 @@ services:
       - operator_password_hash
       - operator_totp_secret
       - database_url
+      - postgres_password
+    <<: *app-hardening
     depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${BMS_IMAGE:-bms:production}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${BMS_WEB_PORT:-8000}:8000"
+    environment: *app-environment
+    secrets: *app-secrets
+    <<: *app-hardening
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - internal_net
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ${BMS_IMAGE:-bms:production}
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    environment: *app-environment
+    secrets: *app-secrets
+    <<: *app-hardening
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.worker", "--health"]
+      interval: 30s
+      timeout: 8s
+      retries: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       pgbouncer:
         condition: service_healthy
       redis:
@@ -53,18 +135,21 @@ services:
       - internal_net
 
   pgbouncer:
-    image: edoburu/pgbouncer:v1.22.0
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      target: pooler
     restart: unless-stopped
     volumes:
       - ./pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
-      - ./userlist.txt:/etc/pgbouncer/userlist.txt:ro
+      - ${PGBOUNCER_USERLIST:-${BMS_SECRETS_DIR:-./secrets}/userlist.txt}:/etc/pgbouncer/userlist.txt:ro
     ports:
-      - "127.0.0.1:6432:6432"
+      - "127.0.0.1:${BMS_POOL_PORT:-6432}:6432"
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "bms"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-p", "6432", "-U", "bms_runtime", "-d", "bms"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -72,7 +157,10 @@ services:
       - internal_net
 
   postgres:
-    image: postgres:16-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      target: database
     restart: unless-stopped
     # Database is strictly private - no host ports published
     environment:
@@ -92,7 +180,10 @@ services:
       - internal_net
 
   redis:
-    image: redis:7-alpine
+    build:
+      context: .
+      dockerfile: Dockerfile.services
+      target: cache
     restart: unless-stopped
     # Redis is strictly private - no host ports published
     command: ["redis-server", "--appendonly", "yes"]
@@ -109,7 +200,7 @@ services:
 networks:
   internal_net:
     driver: bridge
-    internal: false # allows outbound if needed, but no external ingress except web 127.0.0.1:8000
+    internal: false # allows outbound SES/SNS traffic and no external ingress except web 127.0.0.1:8000
 
 volumes:
   postgres_prod_data:
@@ -117,16 +208,16 @@ volumes:
 
 secrets:
   secret_key:
-    file: ./secrets/secret_key.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/secret_key.txt
   webhook_signing_secret:
-    file: ./secrets/webhook_signing_secret.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/webhook_signing_secret.txt
   unsubscribe_signing_key:
-    file: ./secrets/unsubscribe_signing_key.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/unsubscribe_signing_key.txt
   operator_password_hash:
-    file: ./secrets/operator_password_hash.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/operator_password_hash.txt
   operator_totp_secret:
-    file: ./secrets/operator_totp_secret.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/operator_totp_secret.txt
   database_url:
-    file: ./secrets/database_url.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/database_url.txt
   postgres_password:
-    file: ./secrets/postgres_password.txt
+    file: ${BMS_SECRETS_DIR:-./secrets}/postgres_password.txt

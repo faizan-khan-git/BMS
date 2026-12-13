@@ -21,6 +21,7 @@ class Base(DeclarativeBase):
 def get_engine_kwargs() -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "pool_pre_ping": True,
+        "hide_parameters": True,
     }
 
     # QueuePool and Psycopg-specific arguments apply only to PostgreSQL

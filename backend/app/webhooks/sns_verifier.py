@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import re
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,6 +15,7 @@ from app.settings import settings
 SNS_HOST_REGEX = re.compile(r"^sns\.[a-z0-9\-]+\.amazonaws\.com(\.cn)?$", re.IGNORECASE)
 MAX_CERT_CACHE_SIZE = 100
 _CERT_CACHE: dict[str, Any] = {}
+_CACHE_FETCHED: dict[str, float] = {}
 
 # Check if cryptography library is available
 try:
@@ -38,9 +40,19 @@ def validate_signing_cert_url(url: str) -> None:
         raise ValueError(f"Invalid certificate port '{parsed.port}'; port 443 required")
     host = parsed.hostname or ""
     if not SNS_HOST_REGEX.match(host):
-        raise ValueError(f"Untrusted certificate host '{host}'; must match amazonaws.com SNS domain")
-    if not parsed.path.endswith(".pem") or ".." in parsed.path:
-        raise ValueError(f"Invalid certificate path '{parsed.path}'; must end with .pem and contain no traversal")
+        raise ValueError(
+            f"Untrusted certificate host '{host}'; must match amazonaws.com SNS domain"
+        )
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or not re.fullmatch(r"/SimpleNotificationService(?:-[A-Za-z0-9]+)?\.pem", parsed.path)
+    ):
+        raise ValueError(
+            f"Invalid certificate path '{parsed.path}'; must end with .pem and contain no traversal"
+        )
 
 
 def validate_subscribe_url(url: str) -> None:
@@ -55,6 +67,13 @@ def validate_subscribe_url(url: str) -> None:
     host = parsed.hostname or ""
     if not SNS_HOST_REGEX.match(host):
         raise ValueError(f"Untrusted subscribe host '{host}'; must match amazonaws.com SNS domain")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
+        raise ValueError("Invalid subscribe URL")
 
 
 def build_sns_canonical_bytes(payload: dict[str, Any]) -> bytes:
@@ -109,9 +128,7 @@ def _extract_rsa_key_from_cert_pem(pem: str | bytes) -> tuple[int, int]:
         pem_str = pem
 
     b64_lines = [
-        line.strip()
-        for line in pem_str.strip().splitlines()
-        if not line.startswith("-----")
+        line.strip() for line in pem_str.strip().splitlines() if not line.startswith("-----")
     ]
     der_bytes = base64.b64decode("".join(b64_lines))
 
@@ -136,7 +153,11 @@ def _extract_rsa_key_from_cert_pem(pem: str | bytes) -> tuple[int, int]:
                 t_algo, v_algo, sub_pos = _der_read_tlv(v, 0)
                 t_bits, v_bits, _ = _der_read_tlv(v, sub_pos)
                 # RSA encryption OID is 1.2.840.113549.1.1.1 (\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01)
-                if t_algo == 0x30 and t_bits == 0x03 and b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" in v_algo:
+                if (
+                    t_algo == 0x30
+                    and t_bits == 0x03
+                    and b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01" in v_algo
+                ):
                     spki_bits = v_bits
                     break
             except Exception:
@@ -171,21 +192,25 @@ def register_sns_certificate(url: str, cert_pem: str | bytes) -> None:
 def clear_sns_certificate_cache() -> None:
     """Clears the in-memory certificate cache."""
     _CERT_CACHE.clear()
+    _CACHE_FETCHED.clear()
 
 
 def get_sns_certificate(url: str) -> Any:
     """Retrieves or fetches and caches an X.509 certificate for the given validated URL."""
     validate_signing_cert_url(url)
-    if url in _CERT_CACHE:
+    if url in _CERT_CACHE and (
+        url not in _CACHE_FETCHED or time.monotonic() - _CACHE_FETCHED[url] < 3600
+    ):
         return _CERT_CACHE[url]
 
     # Bound cache size
     if len(_CERT_CACHE) >= MAX_CERT_CACHE_SIZE:
-        _CERT_CACHE.clear()
+        clear_sns_certificate_cache()
 
     resp = httpx.get(url, timeout=5.0, follow_redirects=False)
     resp.raise_for_status()
     cert_data = resp.content
+    _CACHE_FETCHED[url] = time.monotonic()
 
     if HAS_CRYPTOGRAPHY:
         cert_obj = x509.load_pem_x509_certificate(cert_data, default_backend())
@@ -207,9 +232,9 @@ def verify_sns_signature(payload: dict[str, Any]) -> bool:
 
     sig_b64 = payload.get("Signature")
     cert_url = payload.get("SigningCertURL")
-    sig_ver = str(payload.get("SignatureVersion", "2"))
+    sig_ver = str(payload.get("SignatureVersion", ""))
 
-    if not sig_b64 or not cert_url:
+    if sig_ver not in {"1", "2"} or not sig_b64 or not cert_url:
         return False
 
     try:
@@ -247,5 +272,11 @@ def verify_sns_signature(payload: dict[str, Any]) -> bool:
             expected_em = b"\x00\x01" + b"\xff" * (k - 3 - len(t)) + b"\x00" + t
             return hmac.compare_digest(recovered_em, expected_em)
 
+    except httpx.RequestError:
+        raise
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code >= 500 or exc.response.status_code == 429:
+            raise
+        return False
     except Exception:
         return False

@@ -10,6 +10,22 @@
 
 No AWS account, domain, SMTP credentials, or paid service is needed for local scaffold work.
 
+## Docker-first setup (recommended)
+
+1. Start Docker Desktop.
+2. From the repository root:
+   ```bash
+   python backend/scripts/generate_prod_secrets.py --output-dir ./secrets
+   docker compose -f docker-compose.prod.yml -f docker-compose.local.yml up --build -d
+   ```
+3. Enroll `operator_totp_secret.txt` in the operator's authenticator. Sign in at
+   `http://localhost:8000` using the protected initial password file and current TOTP.
+4. Run the worker status check:
+   `docker compose -f docker-compose.prod.yml -f docker-compose.local.yml logs --tail=20 worker`
+
+The local overlay keeps production service layout and real Redis throttling while
+allowing plain HTTP. Never use it on an internet-facing host.
+
 ## First-time setup
 
 From the repository root in PowerShell:

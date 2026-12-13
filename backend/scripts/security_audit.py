@@ -67,22 +67,52 @@ def run_security_audit(verbose: bool = False) -> int:
         print("[OK] Session max-age within safe bounds.")
 
     # 4. Email Provider Boundaries
-    if settings.email_provider != "mock":
-        issues.append("CRITICAL: Unauthorized external email provider configured.")
+    if settings.email_provider == "mock":
+        print("[OK] Email provider restricted to local mock.")
+    elif settings.email_provider == "ses":
+        if settings.app_env != "production":
+            warnings.append("WARNING: SES provider is enabled outside production.")
+        if not settings.ses_configuration_set:
+            issues.append(
+                "CRITICAL: SES_CONFIGURATION_SET is required so bounce/complaint events are published."
+            )
+        else:
+            print("[OK] SES configuration set configured for event publishing.")
+        if settings.mail_from_address.endswith("example.test") or settings.mail_from_domain.endswith(
+            "example.test"
+        ):
+            issues.append("CRITICAL: SES sender identity is a placeholder domain.")
+        else:
+            print("[OK] SES sender identity configured.")
+        if not settings.aws_region:
+            issues.append("CRITICAL: AWS_REGION must be configured for SES.")
+        else:
+            print(f"[OK] AWS region: {settings.aws_region}.")
     else:
-        print("[OK] Email provider restricted to safe local mock.")
+        issues.append(f"CRITICAL: Unsupported email provider '{settings.email_provider}'.")
 
-    # 5. Database Schema & Migration Lineage
+    # 5. Public URL and MFA
+    if settings.app_env == "production":
+        if not settings.public_base_url.startswith("https://"):
+            issues.append("CRITICAL: PUBLIC_BASE_URL must use https in production.")
+        else:
+            print("[OK] Public base URL uses HTTPS.")
+        if not settings.operator_totp_secret:
+            issues.append("CRITICAL: OPERATOR_TOTP_SECRET must be configured in production.")
+        else:
+            print("[OK] Operator MFA is configured.")
+
+    # 6. Database Schema & Migration Lineage
     try:
         engine = create_engine(settings.database_url)
         with engine.connect() as conn:
             rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            if rev != "0007_manual_retention":
-                warnings.append(f"WARNING: Current migration revision is '{rev}' (expected '0007_manual_retention').")
+            if rev != "0011_live_dispatch":
+                (issues if settings.app_env == "production" else warnings).append(f"Database revision {rev} must match 0011_live_dispatch.")
             else:
                 print(f"[OK] Database migration verified at head ({rev}).")
     except Exception as exc:
-        warnings.append(f"INFO: Database unreachable during static audit: {exc}")
+        (issues if settings.app_env == "production" else warnings).append(f"Database revision unavailable ({type(exc).__name__}).")
 
     # Summary
     print("-" * 55)

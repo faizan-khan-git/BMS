@@ -1,0 +1,37 @@
+# ==============================================================================
+# Local-only overlay for docker-compose.prod.yml.
+#
+# Purpose: run the production image on a workstation over plain HTTP while
+# keeping real Redis token-bucket throttling and the production service layout.
+#
+# Usage:
+#   docker compose -f docker-compose.prod.yml -f docker-compose.local.yml up -d
+#
+# Never use this overlay on an internet-facing host. It disables secure cookies
+# and relaxes the production startup validation.
+# ==============================================================================
+
+services:
+  migrate:
+    environment:
+      EMAIL_PROVIDER: mock
+      APP_ENV: staging
+      DEBUG: "true"
+      SECURE_COOKIES: "false"
+      PUBLIC_BASE_URL: "http://localhost:8000"
+
+  web:
+    environment:
+      EMAIL_PROVIDER: mock
+      APP_ENV: staging
+      DEBUG: "true"
+      SECURE_COOKIES: "false"
+      PUBLIC_BASE_URL: "http://localhost:8000"
+
+  worker:
+    environment:
+      EMAIL_PROVIDER: mock
+      APP_ENV: staging
+      DEBUG: "true"
+      SECURE_COOKIES: "false"
+      PUBLIC_BASE_URL: "http://localhost:8000"

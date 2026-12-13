@@ -452,7 +452,7 @@ def test_hard_bounce_suppression_and_state_sync(db, sample_template):
     assert ev.outbox_id == outbox.id
 
 
-def test_soft_bounce_does_not_suppress_and_retries(db, sample_template):
+def test_soft_bounce_does_not_suppress_or_resubmit(db, sample_template):
     email = "soft-bounce@example.com"
     norm = normalize_email(email)
 
@@ -492,10 +492,10 @@ def test_soft_bounce_does_not_suppress_and_retries(db, sample_template):
     supp = db.scalar(select(Suppression).where(Suppression.email_normalized == norm))
     assert supp is None
 
-    # 2. Outbox updated to RETRY with incremented attempts
+    # 2. Feedback from an accepted submission must never trigger a duplicate submission.
     db.refresh(outbox)
-    assert outbox.status == OutboxStatus.RETRY
-    assert outbox.attempts == 1
+    assert outbox.status == OutboxStatus.FAILED
+    assert outbox.attempts == 0
     assert "Mailbox full" in (outbox.last_error or "")
 
     # 3. CampaignEvent recorded as soft_bounce

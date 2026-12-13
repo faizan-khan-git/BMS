@@ -65,20 +65,24 @@ def audit_campaign_pilot(campaign_id: int, db=None) -> dict[str, Any]:
                 continue
 
             if email in suppressed_set:
-                issues.append(f"Row {idx} ({email}): Recipient is in the GLOBAL SUPPRESSION list!")
+                issues.append(f"Row {idx} : Recipient is in the GLOBAL SUPPRESSION list!")
 
             # Verify underlying consent record exists and purpose matches
-            if contact_id:
+            if not contact_id:
+                issues.append(f"Row {idx}: Missing approved contact")
+            else:
                 consent = db.scalar(
                     select(ConsentRecord).where(
                         ConsentRecord.contact_id == contact_id,
                         ConsentRecord.purpose == campaign.consent_purpose,
+                        ConsentRecord.list_name == campaign.list_name,
+                        ConsentRecord.id == r.get("consent_record_id"),
                     )
                 )
                 if consent is None:
-                    issues.append(f"Row {idx} ({email}): No matching consent record for purpose '{campaign.consent_purpose}'.")
+                    issues.append(f"Row {idx} : No matching consent record for purpose '{campaign.consent_purpose}'.")
                 elif not consent.provenance:
-                    warnings.append(f"Row {idx} ({email}): Consent evidence provenance details are blank.")
+                    warnings.append(f"Row {idx} : Consent evidence provenance details are blank.")
 
         passed = len(issues) == 0
         print("\nAUDIT OUTCOME:")

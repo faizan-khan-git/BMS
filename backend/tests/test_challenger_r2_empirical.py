@@ -552,7 +552,7 @@ def test_adversarial_suppressed_and_failed_recipient_sync(
 # Focus Area 5: Deliverability, RFC 8058 & Throttling Invariants
 # ==============================================================================
 
-def test_adversarial_rfc8058_and_rfc5322_mime_headers():
+def test_adversarial_rfc8058_and_rfc5322_mime_headers(monkeypatch):
     """Verify MIME generation strictly conforms to RFC 5322 and RFC 8058 specifications:
     - multipart/alternative structure
     - List-Unsubscribe contains https and mailto URLs enclosed in < >
@@ -561,6 +561,7 @@ def test_adversarial_rfc8058_and_rfc5322_mime_headers():
     - Max line length is <= 998 octets
     """
     domain = "transact.example.com"
+    monkeypatch.setattr("app.settings.settings.unsubscribe_mailto", f"unsubscribe@{domain}")
     token = "42.100.abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
     raw_mime = build_rfc_compliant_mime(
         from_name="Transact Security",
@@ -591,7 +592,7 @@ def test_adversarial_rfc8058_and_rfc5322_mime_headers():
 
     # Deliverability Headers
     assert parsed.get("Return-Path") == f"<bounces@bounces.{domain}>"
-    assert parsed.get("Auto-Submitted") == "auto-generated"
+    assert parsed.get("Auto-Submitted") is None
     assert parsed.get("Precedence") == "bulk"
     assert parsed.get("Feedback-ID") == f"campaign-42:template-7:bms:{domain}"
 
@@ -694,6 +695,7 @@ def test_adversarial_ses_provider_dedicated_ip_pool_and_classification():
         text_body="{{unsubscribe_url}}",
         campaign_id=10,
         outbox_id=101,
+        unsubscribe_token="1.2." + "a" * 64,
     )
     assert throttled_res.status == "transient"
     assert "throttled:ThrottlingException" in throttled_res.error_detail
@@ -707,6 +709,7 @@ def test_adversarial_ses_provider_dedicated_ip_pool_and_classification():
         text_body="{{unsubscribe_url}}",
         campaign_id=10,
         outbox_id=102,
+        unsubscribe_token="1.2." + "a" * 64,
     )
     assert paused_res.status == "paused"
 

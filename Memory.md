@@ -4,23 +4,25 @@ Durable context and decisions only. Update this file when a product direction or
 
 ## Current state
 
-- Local mock-only BMS application with a React/Vite UI and FastAPI/PostgreSQL backend.
+- BMS application with a React/Vite UI and FastAPI/PostgreSQL backend supporting both mock and Amazon SES delivery.
 - FastAPI liveness and database-readiness routes, React dashboard shell, SQLAlchemy models, and Alembic migrations exist.
 - Initial schema covers normalized contacts, consent evidence, global suppression entries, staged import batches, operator sessions, audit events, templates, campaigns, outbox jobs, and campaign events. Consent evidence is recorded through CSV import; suppression can be managed manually or by unsubscribe.
 - Operator login uses an environment-configured password hash and opaque server-side sessions; the browser dashboard is gated by login. Set `SECURE_COOKIES=true` behind HTTPS.
-- Campaign drafts reference saved templates and exact consent purposes. Approval freezes content and recipients. A database outbox supports idempotent mock jobs; the worker rechecks consent/suppression and records deduplicated deterministic events. No external sending path exists.
+- Campaign drafts reference saved templates and exact consent purposes. Approval freezes content and recipients. A database outbox supports idempotent jobs; the worker rechecks consent and suppression and records deduplicated events. Amazon SES delivery is available when explicitly enabled.
 - CSV import preview/commit requires explicit consent mapping, stages rows for 30 minutes, and rechecks suppression at commit.
 - Email templates are persisted after HTML sanitization, require plain text and sender/mailing identity, and have one unsubscribe placeholder in each body. Browser preview uses a sandboxed iframe.
-- UI communicates mock-only mode; campaign review and a local database outbox worker are implemented, but there is no real sending workflow.
-- The mock worker uses idempotent outbox keys, bounded retries, dispatch-time consent/suppression checks, deterministic outcomes, and deduplicated campaign events.
+- UI communicates the active provider mode; campaign review and the outbox worker are implemented, and SES delivery is available behind explicit configuration.
+- The worker uses idempotent outbox keys, claim/lease exclusivity, stale-claim recovery, bounded retries, dispatch-time consent/suppression checks, signed unsubscribe tokens, and deduplicated campaign events.
 - Campaign reports separate accepted from delivered, show pending/failed/suppressed counts, and provide audited formula-safe CSV exports.
 - Production configuration validation, baseline API security headers, docs disablement in production mode, and loopback-only Compose ports are in place. Backup/restore steps are documented, but no backup or restore drill has been run.
 - Retention decision: keep contact data and campaign events until an operator manually deletes them. There is no automatic purge. Contact deletion redacts snapshots/outbox rows and invalidates pending previews; existing global suppression entries remain to prevent reimport from restoring eligibility.
 - A stable `UNSUBSCRIBE_SIGNING_KEY` signs per-campaign/contact links without embedding email addresses. GET displays confirmation; POST applies global suppression idempotently.
 - PostgreSQL and Redis are defined for local Compose use.
-- Paid services and SES are not configured.
+- Amazon SES is implemented (boto3, configuration set, signed one-click unsubscribe tokens) but remains disabled until an operator configures a verified domain and explicitly enables it.
+- Production Compose runs a migrate job, web service, and dedicated outbox worker; TLS is provided by an optional Caddy overlay.
+- Provider events without a campaign tag are accepted, outbox rows are claimed before dispatch, and stale claims are swept back to retry.
 - Applied 'ponytail' skill (lazy senior developer: ladder - YAGNI, reuse existing code, stdlib first, native platform features, root-cause fixes, never sacrifice validation/security/accessibility).
-- Automated test suite covers all 15 critical scenarios in Testing.md plus webhooks, alerts, unit checks, MFA, logging, secret file loading, staging rehearsal, security audit, domain DNS, and pilot audience validation with 36 passing tests in `backend/tests/`.
+- Automated test suite covers all 15 critical scenarios in Testing.md plus webhooks, alerts, unit checks, MFA, logging, secret file loading, staging rehearsal, security audit, domain DNS, and pilot audience validation. It runs on SQLite and PostgreSQL; the PostgreSQL regression suite covers foreign keys, enums, bulk enqueue SQL, claim exclusivity, and untagged provider events (246 SQLite tests passing plus 8 PostgreSQL tests).
 - Full automated CI/CD pipeline configured in `.github/workflows/ci.yml` running frontend build, backend lint/test, security audits, drills, and Docker image build.
 - Domain authentication diagnostic & record generator implemented in `backend/scripts/verify_domain_dns.py` for SPF, DKIM, and DMARC compliance.
 - Pilot audience consent verification and risk audit implemented in `backend/scripts/audit_pilot_audience.py`.

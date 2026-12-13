@@ -52,4 +52,28 @@ This creates an atomic snapshot using the SQLite online backup API, tests PRAGMA
 backend\.venv\Scripts\python backend\scripts\backup_drill.py --verify-only backups/bms-sqlite-YYYYMMDD-HHMMSS.db
 ```
 
-These commands have not been run in this development session. A production restore drill and retention approval remain release gates.
+For a PostgreSQL rehearsal, set `BACKUP_DATABASE_URL` to a direct database connection and `RESTORE_ADMIN_URL` to a PostgreSQL instance on which the drill may create a temporary database. Use a compatible version of `pg_dump` and `pg_restore`. Run `python backend/scripts/backup_drill.py --postgres --backup-dir /path/to/private/backups`. The drill compares the restored revision and table counts against the same database snapshot used for the dump, then removes only the database it created.
+
+## Production (PostgreSQL Compose) backup
+
+The production stack keeps PostgreSQL on a private volume. Run a compressed dump
+from the running container:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_dump -U bms -Fc bms > "bms-$(date +%Y%m%d-%H%M%S).dump"
+```
+
+Restore into a disposable database and check the migration revision before
+touching production:
+
+```bash
+docker compose -f docker-compose.prod.yml exec -T postgres createdb -U bms bms_restore_check
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  pg_restore -U bms -d bms_restore_check --no-owner < bms-YYYYMMDD-HHMMSS.dump
+docker compose -f docker-compose.prod.yml exec -T postgres \
+  psql -U bms -d bms_restore_check -c "SELECT version_num FROM alembic_version"
+```
+
+Store dumps on encrypted storage with restricted access. Schedule backups with
+the hosting provider or an external cron; the application does not back itself up.

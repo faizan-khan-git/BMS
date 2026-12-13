@@ -27,9 +27,11 @@ class Settings(BaseSettings):
     email_provider: str = "mock"
     mail_from_name: str = "Bulk Mail Manager Local"
     mail_from_address: str = "operator@example.test"
+    unsubscribe_mailto: str = ""
     reply_to_address: str | None = None
-    custom_mail_from_domain: str | None = "bounces.example.test"
+    custom_mail_from_domain: str | None = None
     mail_from_domain: str = "bounces.example.test"
+    public_base_url: str = ""
 
     # AWS SES & SNS Configuration
     aws_region: str = "us-east-1"
@@ -39,6 +41,11 @@ class Settings(BaseSettings):
     ses_configuration_set: str | None = None
     ses_ip_pool: str | None = None
     sns_verify_signature: bool = True
+    sns_topic_arn: str = ""
+    max_sends_per_day: int = 200
+    max_sends_per_second: int = 1
+    feedback_timeout_seconds: int = 900
+    operator_test_address: str = ""
 
     # Database Pool Sizing
     db_pool_size: int = 10
@@ -60,6 +67,8 @@ class Settings(BaseSettings):
 
     max_sends_per_minute: int = 10
     max_campaign_recipients: int = 50000
+    dispatch_stale_seconds: int = 300
+    contacts_page_size: int = 100
 
     @model_validator(mode="before")
     @classmethod
@@ -77,8 +86,9 @@ class Settings(BaseSettings):
                 file_path = data.get(file_field)
                 if file_path:
                     p = Path(file_path)
-                    if p.is_file():
-                        data[target_field] = p.read_text(encoding="utf-8").strip()
+                    if not p.is_file():
+                        raise ValueError(f"Configured secret file for {target_field} is missing")
+                    data[target_field] = p.read_text(encoding="utf-8").strip()
         return data
 
     @model_validator(mode="after")
@@ -91,7 +101,26 @@ class Settings(BaseSettings):
             raise ValueError("SESSION_MAX_AGE_SECONDS must be between 300 and 86400")
         if self.max_sends_per_minute < 1 or self.max_campaign_recipients < 1:
             raise ValueError("Sending caps must be positive")
+        if self.unsubscribe_mailto:
+            from email_validator import validate_email
+
+            self.unsubscribe_mailto = validate_email(
+                self.unsubscribe_mailto, check_deliverability=False
+            ).normalized
+        if self.public_base_url and not self.public_base_url.startswith(("http://", "https://")):
+            raise ValueError("PUBLIC_BASE_URL must include the http:// or https:// scheme")
+        if (
+            min(self.max_sends_per_day, self.max_sends_per_second, self.feedback_timeout_seconds)
+            < 1
+        ):
+            raise ValueError("Sending limits and feedback timeout must be positive")
+        if self.email_provider == "ses" and self.app_env != "production":
+            raise ValueError("Live SES requires APP_ENV=production")
         if self.app_env == "production":
+            if not self.sns_verify_signature:
+                raise ValueError("Production requires SNS signature verification")
+            if not self.redis_url or not self.database_url.startswith("postgresql+psycopg://"):
+                raise ValueError("Production requires PostgreSQL and Redis")
             if self.debug:
                 raise ValueError("DEBUG must be false in production")
             if (
@@ -104,8 +133,23 @@ class Settings(BaseSettings):
                 )
             if not self.operator_password_hash:
                 raise ValueError("OPERATOR_PASSWORD_HASH must be configured in production")
+            if not self.operator_totp_secret:
+                raise ValueError("OPERATOR_TOTP_SECRET must be configured in production")
             if not self.secure_cookies:
                 raise ValueError("SECURE_COOKIES must be true in production")
+            from urllib.parse import urlsplit
+
+            origin = urlsplit(self.public_base_url)
+            if (
+                origin.scheme != "https"
+                or not origin.hostname
+                or origin.username
+                or origin.password
+                or origin.path not in {"", "/"}
+                or origin.query
+                or origin.fragment
+            ):
+                raise ValueError("PUBLIC_BASE_URL must use https in production")
             if (
                 len(self.unsubscribe_signing_key) < 32
                 or self.unsubscribe_signing_key.startswith("replace-with-")
@@ -122,6 +166,32 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "WEBHOOK_SIGNING_SECRET must be unique, stable, and at least 32 characters"
                 )
+            if self.email_provider == "ses":
+                import re
+
+                if not re.fullmatch(
+                    r"arn:aws(?:-cn|-us-gov)?:sns:"
+                    + re.escape(self.aws_region)
+                    + r":\d{12}:[\w-]+",
+                    self.sns_topic_arn,
+                ):
+                    raise ValueError("Set SNS_TOPIC_ARN to the trusted topic in AWS_REGION")
+                if not self.ses_configuration_set:
+                    raise ValueError(
+                        "SES_CONFIGURATION_SET is required for SES in production so provider events are published"
+                    )
+                if self.mail_from_address.endswith(
+                    "example.test"
+                ) or self.mail_from_domain.endswith("example.test"):
+                    raise ValueError(
+                        "MAIL_FROM_ADDRESS and MAIL_FROM_DOMAIN must be verified domains in production"
+                    )
+                if self.custom_mail_from_domain and self.custom_mail_from_domain.endswith(
+                    "example.test"
+                ):
+                    raise ValueError(
+                        "CUSTOM_MAIL_FROM_DOMAIN must be a verified bounce subdomain in production"
+                    )
         if self.operator_totp_secret:
             import base64
 
@@ -141,12 +211,8 @@ class Settings(BaseSettings):
         env_file=Path(__file__).resolve().parents[2] / ".env",
         secrets_dir="/run/secrets" if Path("/run/secrets").is_dir() else None,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
 
 settings = Settings()
-
-if settings.email_provider not in {"mock", "ses"}:
-    raise RuntimeError(
-        f"Only EMAIL_PROVIDER in ('mock', 'ses') is available in this scaffold, got '{settings.email_provider}'"
-    )

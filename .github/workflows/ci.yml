@@ -25,7 +25,7 @@ jobs:
 
       - name: Install frontend dependencies
         working-directory: frontend
-        run: npm ci
+        run: npm ci && npm audit --audit-level=moderate
 
       - name: Compile and build production assets
         working-directory: frontend
@@ -42,6 +42,25 @@ jobs:
     name: Backend Lint, Test Suite & Drills
     needs: frontend-build
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: bms_ci
+          POSTGRES_USER: bms
+          POSTGRES_PASSWORD: bms_ci_only
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U bms -d bms_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://bms:bms_ci_only@localhost:5432/bms_ci
+      TEST_POSTGRES_URL: postgresql+psycopg://bms:bms_ci_only@localhost:5432/bms_ci
+      APP_ENV: test
+      DEBUG: "true"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -51,7 +70,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/pyproject.toml
+          cache-dependency-path: backend/uv.lock
 
       - name: Download compiled frontend dist
         uses: actions/download-artifact@v4
@@ -61,13 +80,21 @@ jobs:
 
       - name: Install backend and test dependencies
         working-directory: backend
-        run: python -m pip install -e ".[dev]"
+        run: |
+          python -m pip install uv==0.11.3 pip-audit
+          uv export --frozen --extra dev --no-emit-project -o "$RUNNER_TEMP/bms-requirements.txt"
+          python -m pip install --require-hashes -r "$RUNNER_TEMP/bms-requirements.txt"
+          pip-audit --no-deps --disable-pip -r "$RUNNER_TEMP/bms-requirements.txt"
 
       - name: Ruff code quality & formatting checks
         working-directory: backend
         run: ruff check .
 
-      - name: Pytest comprehensive automated test suite (36 tests)
+      - name: PostgreSQL migration verification
+        working-directory: backend
+        run: alembic upgrade head && alembic check
+
+      - name: Pytest suite incl. PostgreSQL regression tests
         working-directory: backend
         run: pytest tests/
 
@@ -77,7 +104,10 @@ jobs:
 
       - name: Local database backup and isolated restore drill
         working-directory: backend
-        run: python scripts/backup_drill.py
+        env:
+          BACKUP_DATABASE_URL: postgresql://bms:bms_ci_only@localhost:5432/bms_ci
+          RESTORE_ADMIN_URL: postgresql://bms:bms_ci_only@localhost:5432/postgres
+        run: python scripts/backup_drill.py --postgres --backup-dir "$RUNNER_TEMP/bms-backup"
 
       - name: Synthetic staging 10-phase end-to-end drill
         working-directory: backend
@@ -98,4 +128,31 @@ jobs:
         uses: actions/setup-buildx-action@v3
 
       - name: Build multi-stage production image
-        run: docker build -t bms:production .
+        env:
+          APP_DOMAIN: localhost
+          ACME_EMAIL: ci@example.org
+          PUBLIC_BASE_URL: https://localhost
+          EMAIL_PROVIDER: mock
+        run: |
+          docker build -t bms:production .
+          mkdir -p "$RUNNER_TEMP/bms-release-secrets"
+          docker run --rm --user "$(id -u):$(id -g)" -e APP_ENV=test -e DEBUG=true \
+            -v "$RUNNER_TEMP/bms-release-secrets:/bootstrap" bms:production \
+            python scripts/generate_prod_secrets.py --output-dir /bootstrap
+          export BMS_SECRETS_DIR="$RUNNER_TEMP/bms-release-secrets"
+          compose=(docker compose -f docker-compose.prod.yml -f docker-compose.tls.yml)
+          "${compose[@]}" build postgres redis pgbouncer caddy
+          "${compose[@]}" up -d --no-build --wait --wait-timeout 180
+          "${compose[@]}" cp caddy:/data/caddy/pki/authorities/local/root.crt "$RUNNER_TEMP/bms-local-ca.crt"
+          curl --fail --cacert "$RUNNER_TEMP/bms-local-ca.crt" https://localhost/ready
+          "${compose[@]}" exec -T worker python -m app.worker --health
+          "${compose[@]}" exec -T web python scripts/security_audit.py
+          scanner=aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          for service in web pgbouncer postgres redis caddy; do
+            container=$("${compose[@]}" ps -q "$service")
+            tag=$(docker inspect --format '{{.Config.Image}}' "$container")
+            docker save -o "$RUNNER_TEMP/bms-image.tar" "$tag"
+            docker run --rm -v "$RUNNER_TEMP/bms-image.tar:/scan/image.tar:ro" \
+              -v bms-ci-trivy:/root/.cache/trivy "$scanner" image \
+              --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --input /scan/image.tar
+          done

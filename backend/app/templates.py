@@ -3,11 +3,14 @@ from __future__ import annotations
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formatdate, make_msgid
+from html import escape
 
 import nh3
 from email_validator import EmailNotValidError, validate_email
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, field_validator
+
+from app.settings import settings
 
 UNSUBSCRIBE_TOKEN = "{{unsubscribe_url}}"
 ALLOWED_TAGS = {
@@ -79,6 +82,15 @@ class TemplateInput(BaseModel):
     html_body: str = Field(min_length=1, max_length=100_000)
     text_body: str = Field(min_length=1, max_length=50_000)
 
+    @field_validator("name", "subject", "sender_name")
+    @classmethod
+    def single_line(cls, value: str) -> str:
+        if any(char in value for char in ("\r", "\n", "\x00")):
+            raise ValueError("Value must be a single line without control characters")
+        if value != value.strip():
+            raise ValueError("Value must not start or end with whitespace")
+        return value
+
     @field_validator("sender_email")
     @classmethod
     def valid_sender(cls, value: str) -> str:
@@ -109,8 +121,8 @@ def render_preview(payload: TemplateInput) -> dict[str, str]:
         "subject": values["subject"],
         "sender": f"{values['sender_name']} <{values['sender_email']}>",
         "mailing_address": values["mailing_address"],
-        "html_body": html,
-        "text_body": text,
+        "html_body": html + "<footer><p>" + escape(values["mailing_address"]) + "</p></footer>",
+        "text_body": text + "\n\n" + values["mailing_address"],
     }
 
 
@@ -127,6 +139,9 @@ def build_rfc_compliant_mime(
     campaign_id: int,
     template_id: int | None = None,
     custom_mail_from_domain: str | None = None,
+    base_url: str | None = None,
+    mailing_address: str = "",
+    reply_to: str | None = None,
 ) -> bytes:
     """Constructs a strict RFC 5322 & RFC 8058 compliant multipart/alternative MIME message.
 
@@ -137,21 +152,22 @@ def build_rfc_compliant_mime(
 
     Headers Injected:
     - RFC 5322: From, To, Subject, Date (GMT), Message-ID
-    - RFC 3834: Auto-Submitted: auto-generated
     - Deliverability: Precedence: bulk
     - Google Postmaster Tools: Feedback-ID
     - SPF Alignment: Return-Path (<bounces@bounces.domain.com>)
     - RFC 8058: List-Unsubscribe (<https://...>, <mailto:...>)
     - RFC 8058: List-Unsubscribe-Post: List-Unsubscribe=One-Click
     """
+    if not unsubscribe_token:
+        raise ValueError("unsubscribe_token is required to build a compliant message")
+
     msg = MIMEMultipart("alternative")
     msg["From"] = f'"{from_name}" <{from_address}>'
     msg["To"] = to_address
     msg["Subject"] = subject
     msg["Date"] = formatdate(localtime=False, usegmt=True)
     msg["Message-ID"] = make_msgid(domain=domain)
-    msg["Reply-To"] = f"support@{domain}"
-    msg["Auto-Submitted"] = "auto-generated"
+    msg["Reply-To"] = reply_to or settings.reply_to_address or from_address
     msg["Precedence"] = "bulk"
 
     # Custom Return-Path for SPF Alignment
@@ -159,9 +175,14 @@ def build_rfc_compliant_mime(
     msg["Return-Path"] = f"<bounces@{mail_from_subdomain}>"
 
     # RFC 8058 One-Click List-Unsubscribe Headers
-    unsub_https = f"https://{domain}/api/v1/unsubscribe/one-click/{unsubscribe_token}"
-    unsub_mailto = f"mailto:unsubscribe@{domain}?subject=unsub_{unsubscribe_token}"
-    msg["List-Unsubscribe"] = f"<{unsub_https}>, <{unsub_mailto}>"
+    public_base = (base_url or settings.public_base_url or f"https://{domain}").rstrip("/")
+    unsub_https = f"{public_base}/api/v1/unsubscribe/one-click/{unsubscribe_token}"
+    msg["List-Unsubscribe"] = f"<{unsub_https}>"
+    if settings.unsubscribe_mailto:
+        msg.replace_header(
+            "List-Unsubscribe",
+            f"<{unsub_https}>, <mailto:{settings.unsubscribe_mailto}?subject=unsub_{unsubscribe_token}>",
+        )
     msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
 
     # Google Postmaster Tools Feedback-ID
@@ -169,8 +190,12 @@ def build_rfc_compliant_mime(
     msg["Feedback-ID"] = f"campaign-{campaign_id}:template-{t_id}:bms:{domain}"
 
     # Render body unsubscribe links
-    rendered_text = text_body.replace(UNSUBSCRIBE_TOKEN, unsub_https)
-    rendered_html = html_body.replace(UNSUBSCRIBE_TOKEN, unsub_https)
+    confirmation = f"{public_base}/unsubscribe/{unsubscribe_token}"
+    rendered_text = text_body.replace(UNSUBSCRIBE_TOKEN, confirmation)
+    rendered_html = html_body.replace(UNSUBSCRIBE_TOKEN, escape(confirmation, quote=True))
+    if mailing_address:
+        rendered_text += "\n\n" + mailing_address
+        rendered_html += "<footer><p>" + escape(mailing_address) + "</p></footer>"
 
     # Attach Plain-Text part first (RFC 2046 requirement)
     part_text = MIMEText(rendered_text, "plain", "utf-8")
@@ -180,5 +205,6 @@ def build_rfc_compliant_mime(
     part_html = MIMEText(rendered_html, "html", "utf-8")
     msg.attach(part_html)
 
-    return msg.as_bytes()
+    from email.policy import SMTP
 
+    return msg.as_bytes(policy=SMTP.clone(max_line_length=998))

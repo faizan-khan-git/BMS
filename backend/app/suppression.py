@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+from datetime import UTC, datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 
@@ -34,6 +35,25 @@ def verify_unsubscribe_token(
     return hmac.compare_digest(token, expected)
 
 
+def _reason_severity(reason: SuppressionReason) -> int:
+    """Higher wins so a later weaker event cannot erase stronger evidence."""
+    return {
+        SuppressionReason.MANUAL: 1,
+        SuppressionReason.UNSUBSCRIBE: 2,
+        SuppressionReason.HARD_BOUNCE: 3,
+        SuppressionReason.COMPLAINT: 4,
+    }[reason]
+
+
+def _stored_severity():
+    return case(
+        (Suppression.reason == SuppressionReason.COMPLAINT, 4),
+        (Suppression.reason == SuppressionReason.HARD_BOUNCE, 3),
+        (Suppression.reason == SuppressionReason.UNSUBSCRIBE, 2),
+        else_=1,
+    )
+
+
 def upsert_global_suppression(
     db: Session,
     email: str,
@@ -41,7 +61,12 @@ def upsert_global_suppression(
     source: str = "aws_sns",
     detail: str | None = None,
 ) -> str:
-    """Inserts or updates a global suppression record using fast index-backed upsert (< 1ms)."""
+    """Inserts a global suppression or upgrades it when the new reason is stronger.
+
+    The first suppression timestamp is preserved. A later, weaker event (for
+    example an unsubscribe after a spam complaint) never downgrades the stored
+    reason, so suppression evidence cannot be erased.
+    """
     try:
         norm_email = normalize_email(email)
     except ValueError:
@@ -61,6 +86,7 @@ def upsert_global_suppression(
     else:
         reason_enum = reason
 
+    new_severity = _reason_severity(reason_enum)
     dialect_name = db.bind.dialect.name if db.bind else "postgresql"
     if dialect_name == "postgresql":
         stmt = (
@@ -78,6 +104,7 @@ def upsert_global_suppression(
                     "source": source,
                     "detail": detail,
                 },
+                where=_stored_severity() < new_severity,
             )
         )
         db.execute(stmt)
@@ -97,18 +124,13 @@ def upsert_global_suppression(
                     "source": source,
                     "detail": detail,
                 },
+                where=_stored_severity() < new_severity,
             )
         )
         db.execute(stmt)
     else:
-        existing = db.scalar(
-            select(Suppression).where(Suppression.email_normalized == norm_email)
-        )
-        if existing:
-            existing.reason = reason_enum
-            existing.source = source
-            existing.detail = detail
-        else:
+        existing = db.scalar(select(Suppression).where(Suppression.email_normalized == norm_email))
+        if existing is None:
             db.add(
                 Suppression(
                     email_normalized=norm_email,
@@ -117,6 +139,10 @@ def upsert_global_suppression(
                     detail=detail,
                 )
             )
+        elif _reason_severity(existing.reason) < new_severity:
+            existing.reason = reason_enum
+            existing.source = source
+            existing.detail = detail
 
     return norm_email
 
@@ -147,65 +173,44 @@ def synchronize_recipient_state(
         cr_status = status_lower
         ob_status = OutboxStatus.FAILED
 
-    cr_updated = 0
-    ob_updated = 0
-    err_str = error_detail or f"provider_{status_lower}"
-
-    # 1. Update by outbox_id (fastest point index update)
+    unchanged = {"campaign_recipients": 0, "outbox_messages": 0}
+    if outbox_id is None and campaign_id is None:
+        return unchanged
+    query = select(OutboxMessage).where(OutboxMessage.email_normalized == email_normalized)
     if outbox_id is not None:
-        res_ob = db.execute(
-            update(OutboxMessage)
-            .where(OutboxMessage.id == outbox_id)
-            .values(status=ob_status, last_error=err_str)
-        )
-        ob_updated = res_ob.rowcount or 0
-
-        res_cr = db.execute(
-            update(CampaignRecipient)
-            .where(CampaignRecipient.outbox_id == outbox_id)
-            .values(status=cr_status)
-        )
-        cr_updated = res_cr.rowcount or 0
-        if ob_updated > 0 or cr_updated > 0:
-            return {"campaign_recipients": cr_updated, "outbox_messages": ob_updated}
-
-    # 2. Update by (campaign_id, email_normalized) composite unique index
+        query = query.where(OutboxMessage.id == outbox_id)
     if campaign_id is not None:
-        res_ob = db.execute(
-            update(OutboxMessage)
-            .where(
-                OutboxMessage.campaign_id == campaign_id,
-                OutboxMessage.email_normalized == email_normalized,
-            )
-            .values(status=ob_status, last_error=err_str)
-        )
-        ob_updated = res_ob.rowcount or 0
-
-        res_cr = db.execute(
-            update(CampaignRecipient)
-            .where(
-                CampaignRecipient.campaign_id == campaign_id,
-                CampaignRecipient.email_normalized == email_normalized,
-            )
-            .values(status=cr_status)
-        )
-        cr_updated = res_cr.rowcount or 0
-        if ob_updated > 0 or cr_updated > 0:
-            return {"campaign_recipients": cr_updated, "outbox_messages": ob_updated}
-
-    # 3. Fallback: Update across all campaigns by email_normalized
-    res_cr = db.execute(
+        query = query.where(OutboxMessage.campaign_id == campaign_id)
+    message = db.scalar(query.with_for_update().execution_options(populate_existing=True))
+    if message is None:
+        return unchanged
+    priority = {
+        OutboxStatus.ACCEPTED: 1,
+        OutboxStatus.FAILED: 2,
+        OutboxStatus.DELIVERED: 3,
+        OutboxStatus.BOUNCED: 4,
+        OutboxStatus.COMPLAINED: 5,
+    }
+    if priority.get(message.status, 0) > priority.get(ob_status, 0):
+        return unchanged
+    now = datetime.now(UTC)
+    message.status = ob_status
+    message.accepted_at = message.accepted_at or now
+    if ob_status != OutboxStatus.ACCEPTED:
+        message.feedback_at = now
+    if ob_status == OutboxStatus.DELIVERED:
+        message.delivered_at = message.delivered_at or now
+    message.last_error = (
+        (error_detail or status_lower)[:200]
+        if ob_status not in (OutboxStatus.ACCEPTED, OutboxStatus.DELIVERED)
+        else None
+    )
+    cr = db.execute(
         update(CampaignRecipient)
-        .where(CampaignRecipient.email_normalized == email_normalized)
+        .where(
+            CampaignRecipient.campaign_id == message.campaign_id,
+            CampaignRecipient.email_normalized == email_normalized,
+        )
         .values(status=cr_status)
     )
-    cr_updated = res_cr.rowcount or 0
-
-    res_ob = db.execute(
-        update(OutboxMessage)
-        .where(OutboxMessage.email_normalized == email_normalized)
-        .values(status=ob_status, last_error=err_str)
-    )
-    ob_updated = res_ob.rowcount or 0
-
-    return {"campaign_recipients": cr_updated, "outbox_messages": ob_updated}
+    return {"campaign_recipients": cr.rowcount, "outbox_messages": 1}

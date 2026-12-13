@@ -11,6 +11,7 @@ import logging
 import os
 import threading
 import time
+from functools import lru_cache
 from typing import Protocol
 
 from app.settings import settings
@@ -136,11 +137,24 @@ class RedisTokenBucketLimiter:
             wait_time = float(result[1])
             return allowed, wait_time
         except Exception as exc:
-            logger.warning("redis_rate_limiter_failed_fallback_to_allow: %s", exc)
-            return True, 0.0
+            logger.warning("redis_rate_limiter_unavailable: %s", type(exc).__name__)
+            return False, 5.0
 
 
 _GLOBAL_IN_MEMORY_LIMITER = InMemoryTokenBucketLimiter()
+
+
+@lru_cache(maxsize=4)
+def redis_client(url: str):
+    from redis import Redis
+    return Redis.from_url(url, socket_connect_timeout=1, socket_timeout=1)
+
+
+@lru_cache(maxsize=4)
+def _redis_limiter(url: str):
+    client = redis_client(url)
+    client.ping()
+    return RedisTokenBucketLimiter(client)
 
 
 def get_rate_limiter() -> RateLimiter:
@@ -149,11 +163,9 @@ def get_rate_limiter() -> RateLimiter:
         return _GLOBAL_IN_MEMORY_LIMITER
 
     try:
-        from redis import Redis
-
-        r = Redis.from_url(settings.redis_url, socket_timeout=1.0)
-        r.ping()
-        return RedisTokenBucketLimiter(r)
+        return _redis_limiter(settings.redis_url)
     except Exception as exc:
-        logger.warning("redis_unavailable_using_in_memory_limiter: %s", exc)
+        if settings.app_env == "production" or settings.email_provider == "ses":
+            raise ConnectionError("Distributed send limiter unavailable") from exc
+        logger.warning("redis_unavailable_using_in_memory_limiter: %s", type(exc).__name__)
         return _GLOBAL_IN_MEMORY_LIMITER

@@ -23,8 +23,8 @@ from app.models import (
     normalize_email,
 )
 
-MAX_FILE_BYTES = 1_000_000
-MAX_ROWS = 5_000
+MAX_FILE_BYTES = 20_000_000
+MAX_ROWS = 50_000
 MAX_COLUMNS = 100
 MAX_CELL_CHARS = 5_000
 REQUIRED_MAPPING = {
@@ -57,7 +57,7 @@ async def read_csv(upload: UploadFile) -> tuple[str, list[str], list[dict[str, s
     raw = await upload.read(MAX_FILE_BYTES + 1)
     await upload.close()
     if len(raw) > MAX_FILE_BYTES:
-        raise HTTPException(413, "CSV exceeds the 1 MB limit")
+        raise HTTPException(413, "CSV exceeds the 20 MB limit")
     try:
         text = raw.decode("utf-8-sig", errors="strict")
     except UnicodeDecodeError as exc:
@@ -73,7 +73,7 @@ async def read_csv(upload: UploadFile) -> tuple[str, list[str], list[dict[str, s
         rows: list[dict[str, str]] = []
         for row in reader:
             if len(rows) >= MAX_ROWS:
-                raise HTTPException(413, "CSV exceeds the 5,000 row limit")
+                raise HTTPException(413, "CSV exceeds the 50,000 row limit")
             if None in row:
                 raise HTTPException(400, "CSV row has more values than the header")
             if any(value is None for value in row.values()):
@@ -131,6 +131,8 @@ def _validate_row(
     except ValueError:
         consented_at = None
         errors.append("invalid_consent_timestamp")
+    if len(source) > 300 or len(purpose) > 300 or len(value("display_name")) > 200:
+        errors.append("field_too_long")
     if errors:
         return None, errors
     return {
@@ -145,11 +147,20 @@ def _validate_row(
 
 
 def preview_rows(
-    rows: list[dict[str, str]], mapping: dict[str, str | None], db: Session
+    rows: list[dict[str, str]],
+    mapping: dict[str, str | None],
+    db: Session,
+    list_name: str = "default",
 ) -> tuple[list[dict[str, Any]], dict[str, int], list[dict[str, Any]]]:
-    existing = set(db.scalars(select(Contact.email_normalized)))
+    existing = set(
+        db.execute(
+            select(Contact.email_normalized, ConsentRecord.purpose)
+            .join(ConsentRecord)
+            .where(ConsentRecord.list_name == list_name)
+        )
+    )
     suppressed = set(db.scalars(select(Suppression.email_normalized)))
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     result: list[dict[str, Any]] = []
     snapshot: list[dict[str, Any]] = []
     counts = {"valid": 0, "invalid": 0, "duplicate": 0, "suppressed": 0}
@@ -160,22 +171,24 @@ def preview_rows(
             result.append({"row": index, "status": "invalid", "errors": errors})
             continue
         address = cleaned["email_normalized"]
+        cleaned["list_name"] = list_name
+        key = (address, cleaned["purpose"])
         if address in suppressed:
             counts["suppressed"] += 1
             result.append({"row": index, "status": "suppressed", "errors": ["globally_suppressed"]})
-        elif address in existing or address in seen:
+        elif key in existing or key in seen:
             counts["duplicate"] += 1
             result.append(
                 {
                     "row": index,
                     "status": "duplicate",
                     "errors": [
-                        "contact_already_exists" if address in existing else "duplicate_in_file"
+                        "contact_already_exists" if key in existing else "duplicate_in_file"
                     ],
                 }
             )
         else:
-            seen.add(address)
+            seen.add(key)
             counts["valid"] += 1
             snapshot.append(cleaned)
             result.append({"row": index, "status": "valid", "errors": []})
@@ -197,35 +210,50 @@ def commit_batch(batch: ImportBatch, token: str, db: Session) -> dict[str, int]:
         raise HTTPException(409, "Import preview is no longer available")
     if not secrets.compare_digest(batch.commit_token_hash, _token_hash(token)):
         raise HTTPException(403, "Invalid import commit token")
-    existing = set(db.scalars(select(Contact.email_normalized)))
-    suppressed = set(db.scalars(select(Suppression.email_normalized)))
     created = 0
     skipped = 0
     for item in batch.rows_snapshot:
         address = item["email_normalized"]
-        if address in existing or address in suppressed:
+        list_name = item.get("list_name", "default")
+        if db.scalar(select(Suppression.id).where(Suppression.email_normalized == address)):
             skipped += 1
             continue
-        contact = Contact(
-            email=item["email"], email_normalized=address, display_name=item["display_name"]
+        contact = db.scalar(
+            select(Contact).where(Contact.email_normalized == address).with_for_update()
         )
-        db.add(contact)
-        try:
-            db.flush()
-        except IntegrityError as exc:
-            raise HTTPException(
-                409, "Contact data changed during commit; create a fresh preview"
-            ) from exc
+        if contact is None:
+            contact = Contact(
+                email=item["email"], email_normalized=address, display_name=item["display_name"]
+            )
+            db.add(contact)
+            try:
+                db.flush()
+            except IntegrityError as exc:
+                raise HTTPException(
+                    409, "Contact data changed during commit; create a fresh preview"
+                ) from exc
+        elif db.scalar(
+            select(ConsentRecord.id)
+            .where(
+                ConsentRecord.contact_id == contact.id,
+                ConsentRecord.list_name == list_name,
+                ConsentRecord.purpose == item["purpose"],
+            )
+            .limit(1)
+        ):
+            skipped += 1
+            continue
         db.add(
             ConsentRecord(
                 contact_id=contact.id,
+                list_name=list_name,
                 source=item["source"],
                 consented_at=datetime.fromisoformat(item["consented_at"]),
                 purpose=item["purpose"],
                 provenance=item["provenance"],
             )
         )
-        existing.add(address)
+        db.flush()
         created += 1
     batch.status = ImportStatus.COMMITTED
     batch.accepted_count = created
@@ -239,7 +267,11 @@ def commit_batch(batch: ImportBatch, token: str, db: Session) -> dict[str, int]:
 
 
 def make_batch(
-    filename: str, rows: list[dict[str, str]], mapping: dict[str, str | None], db: Session
+    filename: str,
+    rows: list[dict[str, str]],
+    mapping: dict[str, str | None],
+    db: Session,
+    list_name: str = "default",
 ) -> tuple[ImportBatch, str, list[dict[str, Any]], dict[str, int]]:
     db.execute(
         delete(ImportBatch).where(
@@ -247,7 +279,7 @@ def make_batch(
             ImportBatch.expires_at <= datetime.now(UTC),
         )
     )
-    report, counts, snapshot = preview_rows(rows, mapping, db)
+    report, counts, snapshot = preview_rows(rows, mapping, db, list_name)
     token = secrets.token_urlsafe(32)
     batch = ImportBatch(
         filename=filename,

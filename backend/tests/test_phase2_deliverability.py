@@ -44,6 +44,8 @@ from app.throttling import (
 # 1. RFC 5322 & RFC 8058 MIME Assembly Tests
 # ==============================================================================
 
+TEST_UNSUB_TOKEN = "1.2." + "a" * 64
+
 def test_build_rfc_compliant_mime_headers_and_structure():
     """Verify MIME structure is multipart/alternative with plain text first, HTML second,
     and all mandatory RFC 8058 and deliverability headers.
@@ -72,14 +74,14 @@ def test_build_rfc_compliant_mime_headers_and_structure():
     # 1. RFC 8058 Mandatory One-Click Unsubscribe Headers
     assert "List-Unsubscribe" in msg
     assert f"<https://{domain}/api/v1/unsubscribe/one-click/{token}>" in msg["List-Unsubscribe"]
-    assert f"<mailto:unsubscribe@{domain}?subject=unsub_{token}>" in msg["List-Unsubscribe"]
+    assert msg["List-Unsubscribe"].count("<") == 1
     assert msg["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
 
     # 2. RFC 5322 & Deliverability Headers
     assert msg["From"] == f'"Marketing Team" <newsletter@{domain}>'
     assert msg["To"] == "subscriber@gmail.com"
     assert msg["Subject"] == "Monthly Product Update"
-    assert msg["Auto-Submitted"] == "auto-generated"
+    assert msg.get("Auto-Submitted") is None
     assert msg["Precedence"] == "bulk"
     assert msg["Return-Path"] == f"<bounces@bounces.{domain}>"
     assert msg["Feedback-ID"] == f"campaign-42:template-7:bms:{domain}"
@@ -93,7 +95,7 @@ def test_build_rfc_compliant_mime_headers_and_structure():
     assert parts[1].get_content_type() == "text/html"
 
     # Verify placeholder replacement
-    expected_url = f"https://{domain}/api/v1/unsubscribe/one-click/{token}"
+    expected_url = f"https://{domain}/unsubscribe/{token}"
     assert expected_url in parts[0].get_payload(decode=True).decode("utf-8")
     assert expected_url in parts[1].get_payload(decode=True).decode("utf-8")
 
@@ -154,23 +156,23 @@ def test_ses_provider_error_classification():
     """Verify AmazonSESProvider maps AWS ClientErrors to BMS dispatch statuses."""
     # Throttling -> transient
     p_throttle = AmazonSESProvider(client=DummySESClient(mode="error", error_code="TooManyRequestsException"))
-    r_throttle = p_throttle.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+    r_throttle = p_throttle.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
     assert r_throttle.status == "transient"
     assert "throttled:TooManyRequestsException" in r_throttle.error_detail
 
-    # Hard bounce / domain rejected -> hard_bounce
+    # SES submission rejection is not recipient bounce evidence.
     p_reject = AmazonSESProvider(client=DummySESClient(mode="error", error_code="MessageRejected"))
-    r_reject = p_reject.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
-    assert r_reject.status == "hard_bounce"
+    r_reject = p_reject.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
+    assert r_reject.status == "failed"
 
     # Account suspended -> paused
     p_pause = AmazonSESProvider(client=DummySESClient(mode="error", error_code="AccountSuspendedException"))
-    r_pause = p_pause.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+    r_pause = p_pause.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
     assert r_pause.status == "paused"
 
     # Bad request / malformed -> failed
     p_bad = AmazonSESProvider(client=DummySESClient(mode="error", error_code="BadRequestException"))
-    r_bad = p_bad.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1)
+    r_bad = p_bad.dispatch(email="t@a.com", subject="s", html_body="{{unsubscribe_url}}", text_body="{{unsubscribe_url}}", campaign_id=1, outbox_id=1, unsubscribe_token=TEST_UNSUB_TOKEN)
     assert r_bad.status == "failed"
 
 
@@ -353,8 +355,8 @@ def test_settings_email_provider_validation():
     s_mock = Settings(email_provider="mock")
     assert s_mock.email_provider == "mock"
 
-    s_ses = Settings(email_provider="ses")
-    assert s_ses.email_provider == "ses"
+    with pytest.raises(ValueError, match="APP_ENV=production"):
+        Settings(email_provider="ses", app_env="test")
 
     with pytest.raises(ValueError) as exc_info:
         Settings(email_provider="sendgrid")

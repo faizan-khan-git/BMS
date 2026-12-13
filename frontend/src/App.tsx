@@ -1,5 +1,5 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from "react";
-import { api } from "./api";
+import { api, ApiError } from "./api";
 
 type Operator = { username: string };
 type LoginResponse = { username?: string; csrf_token?: string; mfa_required?: boolean; message?: string };
@@ -26,10 +26,17 @@ type CampaignItem = {
   name: string;
   template_id: number;
   consent_purpose: string;
+  provider: string;
+  list_name: string;
+  scheduled_at: string | null;
+  operator_test: boolean;
   status: string;
   recipient_count: number;
 };
 type Eligibility = {
+  provider: string;
+  sender_email: string;
+  review_digest: string;
   eligible_count: number;
   excluded_count: number;
   eligible: { contact_id: number; email: string; consent_record_id: number }[];
@@ -59,6 +66,7 @@ type ContactRow = {
   email: string;
   display_name: string | null;
   consent_records: number;
+  evidence: { source: string; list_name: string; purpose: string; consented_at: string; provenance: string }[];
   created_at: string;
 };
 type SuppressionRow = {
@@ -158,6 +166,11 @@ export function App() {
   const [campaigns, setCampaigns] = useState<CampaignItem[]>([]);
   const [campaignSearch, setCampaignSearch] = useState("");
   const [campaignName, setCampaignName] = useState("");
+  const [importList, setImportList] = useState("default");
+  const [campaignList, setCampaignList] = useState("default");
+  const [schedule, setSchedule] = useState("");
+  const [operatorTest, setOperatorTest] = useState(false);
+  const providerLabel = healthStatus?.email_provider === "ses" ? "Live Amazon SES" : healthStatus?.email_provider === "mock" ? "Mock delivery" : "Checking provider";
   const [campaignPurpose, setCampaignPurpose] = useState("");
   const [campaignTemplateId, setCampaignTemplateId] = useState("");
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | null>(null);
@@ -170,6 +183,7 @@ export function App() {
   // Suppressions
   const [suppressions, setSuppressions] = useState<SuppressionRow[]>([]);
   const [suppressionEmail, setSuppressionEmail] = useState("");
+  const [suppressionSearch, setSuppressionSearch] = useState("");
   const [suppressionDetail, setSuppressionDetail] = useState("");
   const [suppressionMessage, setSuppressionMessage] = useState("");
   const [suppressionError, setSuppressionError] = useState("");
@@ -197,9 +211,10 @@ export function App() {
     }
   }
 
-  async function loadContacts() {
+  async function loadContacts(search = "") {
     try {
-      const list = await api<ContactRow[]>("/contacts");
+      const query = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : "";
+      const list = await api<ContactRow[]>(`/contacts${query}`);
       setContacts(list);
     } catch {
       // Ignore initial load failure if unauthenticated
@@ -224,9 +239,10 @@ export function App() {
     }
   }
 
-  async function loadSuppressions() {
+  async function loadSuppressions(search = "") {
     try {
-      const list = await api<SuppressionRow[]>("/suppressions");
+      const query = search.trim() ? `?q=${encodeURIComponent(search.trim())}` : "";
+      const list = await api<SuppressionRow[]>(`/suppressions${query}`);
       setSuppressions(list);
     } catch {
       // Ignore
@@ -277,6 +293,34 @@ export function App() {
     }
   }, [operator]);
 
+  // Expire the UI session when the API rejects the cookie
+  useEffect(() => {
+    const onUnauthorized = () => {
+      setOperator(null);
+      setCsrf("");
+    };
+    window.addEventListener("bms:unauthorized", onUnauthorized);
+    return () => window.removeEventListener("bms:unauthorized", onUnauthorized);
+  }, []);
+
+  // Debounced server-side contact search
+  useEffect(() => {
+    if (!operator) return;
+    const timer = setTimeout(() => {
+      void loadContacts(contactSearch);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [contactSearch, operator]);
+
+  // Debounced server-side suppression search
+  useEffect(() => {
+    if (!operator) return;
+    const timer = setTimeout(() => {
+      void loadSuppressions(suppressionSearch);
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [suppressionSearch, operator]);
+
   // Auth actions
   async function signIn(event: FormEvent) {
     event.preventDefault();
@@ -311,14 +355,19 @@ export function App() {
 
   async function signOut() {
     setPendingAction("signout");
+    setAuthError("");
     try {
       await api("/auth/logout", {
         method: "POST",
         headers: { "X-CSRF-Token": csrf },
       });
-    } finally {
       setOperator(null);
       setCsrf("");
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) {
+        setAuthError("Sign-out could not be confirmed. Please try again.");
+      }
+    } finally {
       setPendingAction(null);
     }
   }
@@ -334,10 +383,31 @@ export function App() {
       return;
     }
     const text = await file.slice(0, 100_000).text();
-    const first = text.split(/\r?\n/, 1)[0] || "";
-    const parsed = first.split(",").map((s) => s.trim().replace(/^"|"$/g, ""));
-    setHeaders(parsed);
-    const guess = (patterns: RegExp[]) => parsed.find((h) => patterns.some((p) => p.test(h))) || "";
+    const first = text.replace(/^\uFEFF/, "").split(/\r?\n/, 1)[0] || "";
+    const parsed: string[] = [];
+    let current = "";
+    let quoted = false;
+    for (let i = 0; i < first.length; i += 1) {
+      const char = first[i];
+      if (char === '"') {
+        if (quoted && first[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          quoted = !quoted;
+        }
+      } else if (char === "," && !quoted) {
+        parsed.push(current.trim());
+        current = "";
+      } else {
+        current += char;
+      }
+    }
+    parsed.push(current.trim());
+    const cleanedHeaders = parsed.filter((header) => header.length > 0);
+    setHeaders(cleanedHeaders);
+    const guess = (patterns: RegExp[]) =>
+      cleanedHeaders.find((h) => patterns.some((p) => p.test(h))) || "";
     setMapping({
       email: guess([/^email$/i, /e-mail/i]),
       consent_source: guess([/consent.*source/i, /signup.*source/i]),
@@ -356,6 +426,7 @@ export function App() {
     setPendingAction("preview_import");
     const form = new FormData();
     form.append("file", csv);
+    form.append("list_name", importList.trim());
     form.append("mapping_json", JSON.stringify(mapping));
     try {
       const response = await fetch("/api/imports/preview", {
@@ -500,6 +571,9 @@ export function App() {
           name: campaignName,
           template_id: Number(campaignTemplateId),
           consent_purpose: campaignPurpose,
+          list_name: campaignList.trim(),
+          scheduled_at: schedule ? new Date(schedule).toISOString() : null,
+          operator_test: operatorTest,
         }),
       });
       setCampaigns((cur) => [created, ...cur]);
@@ -531,10 +605,18 @@ export function App() {
     }
   }
 
-  function promptApproveCampaign(id: number, name: string) {
+  async function promptApproveCampaign(id: number, name: string) {
+    let review: Eligibility;
+    try {
+      review = await api<Eligibility>(`/campaigns/${id}/eligibility`);
+    } catch (err) {
+      setCampaignError(err instanceof Error ? err.message : "Could not review this audience");
+      return;
+    }
+
     setConfirmModal({
       title: "Approve Campaign & Freeze Audience",
-      description: `Approve "${name}"? This freezes the message content and recipient snapshot. No further recipient additions can occur.`,
+      description: `Approve "${name}"? Freeze the message from ${review.sender_email} for ${review.eligible_count} recipients using ${review.provider.toUpperCase()}?`,
       confirmLabel: "Approve Snapshot",
       onConfirm: async () => {
         setPendingAction(`approve_${id}`);
@@ -542,6 +624,7 @@ export function App() {
         try {
           const approved = await api<CampaignItem>(`/campaigns/${id}/approve`, {
             method: "POST",
+            body: JSON.stringify({ provider: review.provider, sender_email: review.sender_email, recipient_count: review.eligible_count, review_digest: review.review_digest }),
             headers: { "X-CSRF-Token": csrf },
           });
           setCampaigns((cur) => cur.map((c) => (c.id === id ? approved : c)));
@@ -562,7 +645,7 @@ export function App() {
     if (action === "cancel") {
       setConfirmModal({
         title: "Cancel Campaign",
-        description: `Cancel "${name}"? All pending or retry mock jobs will be marked terminal FAILED and cannot be resumed.`,
+        description: `Cancel "${name}"? All pending or retry jobs will be marked terminal FAILED and cannot be resumed.`,
         confirmLabel: "Cancel Campaign",
         isDestructive: true,
         onConfirm: () => doTransition(id, action),
@@ -593,15 +676,15 @@ export function App() {
     }
   }
 
-  async function queueMockCampaignAction(id: number) {
+  async function queueCampaignAction(id: number) {
     setPendingAction(`queue_${id}`);
     setCampaignError("");
     try {
-      const result = await api<{ status: string; new_jobs: number }>(`/campaigns/${id}/enqueue-mock`, {
+      const result = await api<{ status: string; new_jobs: number }>(`/campaigns/${id}/enqueue`, {
         method: "POST",
         headers: { "X-CSRF-Token": csrf },
       });
-      setCampaignMessage(`Enqueued ${result.new_jobs} mock jobs into database outbox.`);
+      setCampaignMessage(`Enqueued ${result.new_jobs} jobs for dispatch.`);
       setCampaignEventRows(await api<CampaignEvent[]>(`/campaigns/${id}/events`));
       void loadDashboardSummary();
     } catch (err) {
@@ -663,6 +746,10 @@ export function App() {
 
   async function downloadCampaignExport(id: number) {
     const response = await fetch(`/api/campaigns/${id}/export.csv`, { credentials: "same-origin" });
+    if (response.status === 401) {
+      window.dispatchEvent(new CustomEvent("bms:unauthorized"));
+      return;
+    }
     if (!response.ok) {
       setCampaignError("Export download failed.");
       return;
@@ -874,7 +961,7 @@ export function App() {
           <div className="mt-6 border-t border-white/5 pt-4 text-center">
             <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-400/20 bg-amber-400/10 px-2.5 py-1 text-[11px] font-medium text-amber-300">
               <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-              MOCK MODE · No real network dispatch
+              Operator access
             </span>
           </div>
         </div>
@@ -933,16 +1020,10 @@ export function App() {
                 <p className="text-xs font-semibold text-slate-300">Operator</p>
                 <p className="text-xs text-slate-400 truncate max-w-[120px]">{operator.username}</p>
               </div>
-              <button
-                onClick={() => void signOut()}
-                className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-slate-300 transition hover:bg-rose-500/20 hover:text-rose-300"
-              >
-                Sign out
-              </button>
             </div>
             <div className="mt-3 flex items-center gap-1.5 text-[11px] text-accent">
               <span className="h-1.5 w-1.5 rounded-full bg-accent animate-pulse" />
-              <span>Isolated Local Mode</span>
+              <span>{providerLabel}</span>
             </div>
           </div>
         </aside>
@@ -986,10 +1067,18 @@ export function App() {
 
             <div className="flex items-center gap-3">
               <span className="rounded-full border border-accent/30 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent">
-                MOCK ONLY · ZERO SPEND
+                {providerLabel}
               </span>
+              <button
+                disabled={pendingAction === "signout"}
+                onClick={() => void signOut()}
+                className="rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1 text-xs text-slate-300 transition hover:bg-rose-500/20 hover:text-rose-300"
+              >
+                Sign out
+              </button>
             </div>
           </header>
+          {authError && <p role="alert" className="mb-4 text-sm text-rose-300">{authError}</p>}
 
           {/* Section: Overview */}
           {activeSection === "overview" && (
@@ -1003,7 +1092,7 @@ export function App() {
                       Permission-Based Safeguards Active
                     </h2>
                     <p className="mt-1 text-xs leading-5 text-amber-200/80">
-                      This environment operates in local mock mode. All campaign snapshots freeze verified consent records and recheck global suppression at dispatch. No email leaves the machine.
+                      Campaign approval freezes the sender, content and eligible audience. The worker checks consent and suppression again at dispatch.
                     </p>
                   </div>
                 </div>
@@ -1072,7 +1161,7 @@ export function App() {
                   {
                     label: "Messages Dispatched",
                     val: dashboardSummary?.accepted_messages,
-                    note: "Mock accepted & delivered",
+                    note: "Provider-accepted messages",
                     icon: "📨",
                   },
                   {
@@ -1125,7 +1214,7 @@ export function App() {
                   >
                     <span className="text-lg">📋</span>
                     <span className="mt-2 text-sm font-semibold text-slate-200">Review & Approve</span>
-                    <span className="mt-1 text-xs text-slate-400">Freeze audience snapshots and trigger mock queue</span>
+                    <span className="mt-1 text-xs text-slate-400">Freeze audience snapshots and queue approved mail</span>
                   </button>
                 </div>
               </div>
@@ -1147,6 +1236,10 @@ export function App() {
                 </div>
 
                 <form onSubmit={requestPreview} className="mt-5 space-y-4">
+                  <label className="block text-sm">Consent list
+                    <input required maxLength={100} value={importList} onChange={(e) => {setImportList(e.target.value); setPreview(null);}}
+                      className="ml-2 rounded bg-slate-950 p-2" />
+                  </label>
                   <div>
                     <label className="block text-xs font-medium text-slate-300">Select CSV file</label>
                     <input
@@ -1313,7 +1406,7 @@ export function App() {
                           <tr key={contact.id} className="hover:bg-white/[0.02]">
                             <td className="p-3 font-mono text-slate-200">{contact.email}</td>
                             <td className="p-3 text-slate-400">{contact.display_name || "—"}</td>
-                            <td className="p-3 text-slate-400">{contact.consent_records} active</td>
+                            <td className="p-3 text-slate-400"><details><summary>{contact.consent_records} records</summary>{contact.evidence.map((r, i) => <p key={i} className="mt-1">{r.list_name} · {r.purpose} · {r.source} · {new Date(r.consented_at).toLocaleString()} · {r.provenance}</p>)}</details></td>
                             <td className="p-3 text-right">
                               <button
                                 onClick={() => promptDeleteContact(contact)}
@@ -1519,7 +1612,7 @@ export function App() {
                         <iframe
                           title="Sanitized Email Preview"
                           sandbox=""
-                          srcDoc={`<!doctype html><meta charset="utf-8"><body style="font-family:system-ui,-apple-system,sans-serif;padding:12px;color:#0f172a">${templatePreview.html_body}<hr style="margin-top:20px;border:0;border-top:1px solid #cbd5e1"><small style="color:#64748b">${templatePreview.mailing_address}</small></body>`}
+                          srcDoc={`<!doctype html><meta charset="utf-8"><body style="font-family:system-ui,-apple-system,sans-serif;padding:12px;color:#0f172a">${templatePreview.html_body}</body>`}
                           className="mt-2 h-72 w-full rounded border-0 bg-white"
                         />
                       </div>
@@ -1576,6 +1669,13 @@ export function App() {
                     onChange={(e) => setCampaignPurpose(e.target.value)}
                     className="rounded-lg border border-white/10 bg-slate-950 px-3 py-2.5 text-xs text-slate-100 outline-none focus:border-accent"
                   />
+                  <label className="text-xs">Consent list
+                    <input required maxLength={100} value={campaignList} onChange={(e) => setCampaignList(e.target.value)} className="block w-full rounded bg-slate-950 p-2" />
+                  </label>
+                  <label className="text-xs">Earliest send time (local, optional)
+                    <input type="datetime-local" value={schedule} onChange={(e) => setSchedule(e.target.value)} className="block w-full rounded bg-slate-950 p-2" />
+                  </label>
+                  <label className="text-xs"><input type="checkbox" checked={operatorTest} onChange={(e) => setOperatorTest(e.target.checked)} /> Send only to configured operator test address</label>
                   <button
                     type="submit"
                     disabled={pendingAction === "create_campaign"}
@@ -1682,7 +1782,7 @@ export function App() {
                             </span>
                           </div>
                           <p className="mt-1 text-xs text-slate-400">
-                            Purpose: <span className="font-mono text-slate-300">{item.consent_purpose}</span>
+                            Purpose: <span className="font-mono text-slate-300">{item.list_name} / {item.consent_purpose}</span> · {item.provider.toUpperCase()} {item.operator_test && "· Operator test"} {item.scheduled_at && new Date(item.scheduled_at).toLocaleString()}
                             {item.status === "approved" && (
                               <span> · {item.recipient_count} frozen snapshot recipients</span>
                             )}
@@ -1710,10 +1810,10 @@ export function App() {
                           {item.status === "approved" && (
                             <>
                               <button
-                                onClick={() => void queueMockCampaignAction(item.id)}
+                                onClick={() => void queueCampaignAction(item.id)}
                                 className="rounded-lg border border-accent/40 bg-accent/10 px-3 py-1.5 text-xs font-semibold text-accent hover:bg-accent/20"
                               >
-                                Queue Mock Jobs
+                                Queue {item.provider.toUpperCase()} Jobs
                               </button>
                               <button
                                 onClick={() => promptTransitionCampaign(item.id, item.name, "pause")}
@@ -1938,12 +2038,21 @@ export function App() {
                   <h2 className="text-base font-semibold text-slate-100">
                     Active Global Suppression List ({suppressions.length})
                   </h2>
-                  <button
-                    onClick={() => void loadSuppressions()}
-                    className="rounded border border-white/10 px-2.5 py-1 text-xs text-slate-400 hover:text-slate-200"
-                  >
-                    Refresh
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="search"
+                      placeholder="Search suppressed email…"
+                      value={suppressionSearch}
+                      onChange={(e) => setSuppressionSearch(e.target.value)}
+                      className="w-56 rounded-lg border border-white/10 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-accent"
+                    />
+                    <button
+                      onClick={() => void loadSuppressions(suppressionSearch)}
+                      className="rounded border border-white/10 px-2.5 py-1 text-xs text-slate-400 hover:text-slate-200"
+                    >
+                      Refresh
+                    </button>
+                  </div>
                 </div>
 
                 {suppressions.length === 0 ? (
