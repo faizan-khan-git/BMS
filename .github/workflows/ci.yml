@@ -41,7 +41,7 @@ jobs:
   backend-test:
     name: Backend Lint, Test Suite & Drills
     needs: frontend-build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16-alpine
@@ -107,7 +107,13 @@ jobs:
         env:
           BACKUP_DATABASE_URL: postgresql://bms:bms_ci_only@localhost:5432/bms_ci
           RESTORE_ADMIN_URL: postgresql://bms:bms_ci_only@localhost:5432/postgres
-        run: python scripts/backup_drill.py --postgres --backup-dir "$RUNNER_TEMP/bms-backup"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          pg_dump --version
+          pg_restore --version
+          python scripts/backup_drill.py --postgres --backup-dir "$RUNNER_TEMP/bms-backup"
 
       - name: Synthetic staging 10-phase end-to-end drill
         working-directory: backend
@@ -124,8 +130,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Docker Buildx
-        uses: actions/setup-buildx-action@v3
+      - name: Verify the runner's Docker builder
+        run: docker buildx inspect default --bootstrap
 
       - name: Build multi-stage production image
         env:
