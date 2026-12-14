@@ -1,0 +1,143 @@
+# Render Blueprint for the Bulk Mail Management System (BMS)
+#
+# Topology (mirrors docker-compose.prod.yml without PgBouncer/Caddy, which Render replaces):
+#   bms-web     FastAPI API + compiled React UI (Docker), HTTPS terminated by Render
+#   bms-worker  Outbox dispatcher (python -m app.worker), same image
+#   bms-db      Managed PostgreSQL 16
+#   bms-redis   Managed Key Value (Redis-compatible) for rate limits and ISP token buckets
+#
+# Both app services run scripts/render_migrate.py as their pre-deploy command. It
+# takes a PostgreSQL advisory lock, so concurrent deploys apply migrations once.
+#
+# Secrets that must be supplied by the operator (sync: false):
+#   OPERATOR_PASSWORD_HASH  pwdlib/argon2 hash of the operator password
+#   OPERATOR_TOTP_SECRET    Base32 TOTP secret enrolled in the operator's authenticator
+# Generate both with: python backend/scripts/generate_prod_secrets.py --output-dir <private dir>
+#
+# Email stays on the mock provider. Live Amazon SES additionally needs
+# EMAIL_PROVIDER=ses, SES_CONFIGURATION_SET, SNS_TOPIC_ARN, a verified MAIL_FROM
+# domain and AWS credentials (see DEPLOYMENT.md and SES_SETUP.md).
+
+envVarGroups:
+  - name: bms-shared
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: DEBUG
+        value: "false"
+      - key: SECURE_COOKIES
+        value: "true"
+      - key: PUBLIC_BASE_URL
+        value: https://bms-web-bem1.onrender.com
+      - key: EMAIL_PROVIDER
+        value: mock
+      # Stable signing keys: shared by web and worker (unsubscribe links are
+      # minted by one and verified by the other). Never rotate casually.
+      - key: SECRET_KEY
+        generateValue: true
+      - key: UNSUBSCRIBE_SIGNING_KEY
+        generateValue: true
+      - key: WEBHOOK_SIGNING_SECRET
+        generateValue: true
+      - key: OPERATOR_USERNAME
+        value: operator
+      - key: OPERATOR_PASSWORD_HASH
+        sync: false
+      - key: OPERATOR_TOTP_SECRET
+        sync: false
+      - key: SESSION_MAX_AGE_SECONDS
+        value: "28800"
+      - key: MAIL_FROM_NAME
+        value: Bulk Mail Manager
+      - key: MAIL_FROM_ADDRESS
+        value: operator@example.test
+      - key: MAIL_FROM_DOMAIN
+        value: bounces.example.test
+      - key: AWS_REGION
+        value: us-east-1
+      - key: MAX_SENDS_PER_SECOND
+        value: "1"
+      - key: MAX_SENDS_PER_DAY
+        value: "200"
+      - key: MAX_SENDS_PER_MINUTE
+        value: "1000"
+      - key: MAX_CAMPAIGN_RECIPIENTS
+        value: "50000"
+      - key: FEEDBACK_TIMEOUT_SECONDS
+        value: "900"
+      - key: DISPATCH_STALE_SECONDS
+        value: "300"
+      # Two services share the database without PgBouncer; keep pools small.
+      - key: DB_POOL_SIZE
+        value: "5"
+      - key: DB_MAX_OVERFLOW
+        value: "5"
+      - key: DB_POOL_RECYCLE
+        value: "1800"
+      - key: DB_POOL_TIMEOUT
+        value: "30"
+
+services:
+  - type: web
+    name: bms-web
+    runtime: docker
+    plan: starter
+    region: oregon
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /ready
+    preDeployCommand: python scripts/render_migrate.py
+    autoDeployTrigger: commit
+    envVars:
+      - fromGroup: bms-shared
+      - key: PORT
+        value: "8000"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bms-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: bms-redis
+          property: connectionString
+
+  - type: worker
+    name: bms-worker
+    runtime: docker
+    plan: starter
+    region: oregon
+    branch: main
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: python -m app.worker
+    preDeployCommand: python scripts/render_migrate.py
+    autoDeployTrigger: commit
+    envVars:
+      - fromGroup: bms-shared
+      - key: DATABASE_URL
+        fromDatabase:
+          name: bms-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: bms-redis
+          property: connectionString
+
+  - type: keyvalue
+    name: bms-redis
+    plan: free
+    region: oregon
+    maxmemoryPolicy: noeviction
+    ipAllowList: [] # internal network only
+
+databases:
+  - name: bms-db
+    databaseName: bms
+    user: bms
+    plan: basic-256mb
+    region: oregon
+    postgresMajorVersion: "16"
+    ipAllowList: [] # internal network only
