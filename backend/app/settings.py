@@ -89,6 +89,14 @@ class Settings(BaseSettings):
                     if not p.is_file():
                         raise ValueError(f"Configured secret file for {target_field} is missing")
                     data[target_field] = p.read_text(encoding="utf-8").strip()
+            # Managed providers (e.g. Render) hand out postgres:// or postgresql:// URLs.
+            # Pin the psycopg 3 driver that the application and migrations require.
+            url = data.get("database_url")
+            if isinstance(url, str):
+                for prefix in ("postgres://", "postgresql://"):
+                    if url.startswith(prefix):
+                        data["database_url"] = "postgresql+psycopg://" + url[len(prefix) :]
+                        break
         return data
 
     @model_validator(mode="after")

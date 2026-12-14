@@ -18,6 +18,7 @@ contacts*.csv
 exports/
 backups/
 secrets/*.txt
+secrets/*.json
 userlist.txt
 .agents/
 .postqode/

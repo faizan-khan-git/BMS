@@ -416,3 +416,18 @@ def test_stale_live_claim_is_held(db, sample_template):
     assert sweep_stale_dispatching(db) == 1
     db.refresh(msg)
     assert msg.status == OutboxStatus.UNCERTAIN
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "postgres://u:p@db.internal:5432/bms",
+        "postgresql://u:p@db.internal:5432/bms",
+        "postgresql+psycopg://u:p@db.internal:5432/bms",
+    ],
+)
+def test_managed_database_urls_use_psycopg_driver(raw, monkeypatch):
+    from app.settings import Settings
+
+    monkeypatch.setenv("DATABASE_URL", raw)
+    assert Settings().database_url == "postgresql+psycopg://u:p@db.internal:5432/bms"
