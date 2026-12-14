@@ -13,6 +13,7 @@ from sqlalchemy import select
 
 from app.auth import AuditEvent
 from app.main import app
+from app.settings import settings
 from app.webhooks.sns_router import process_sns_notification
 from app.webhooks.sns_verifier import (
     build_sns_canonical_bytes,
@@ -362,6 +363,20 @@ def test_crypto_signature_version_1_sha1_support_and_tampering():
     tampered_sha1 = dict(signed_sha1)
     tampered_sha1["Message"] = "tampered sha1 payload"
     assert verify_sns_signature(tampered_sha1) is False
+
+
+@pytest.mark.parametrize(("version", "accepted"), [("1", False), ("2", True)])
+def test_production_requires_sns_signature_version_2(monkeypatch, version, accepted):
+    monkeypatch.setattr(settings, "app_env", "production")
+    payload = {
+        "Type": "Notification",
+        "MessageId": str(uuid.uuid4()),
+        "TopicArn": "arn:aws:sns:us-east-1:123456789012:bms-events",
+        "Message": "production feedback",
+        "Timestamp": "2026-11-15T12:00:00.000Z",
+        "SignatureVersion": version,
+    }
+    assert verify_sns_signature(sign_mock_sns_payload(payload)) is accepted
 
 
 def test_crypto_key_confusion_attack():

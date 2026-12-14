@@ -87,7 +87,14 @@ Complete these in AWS before enabling `EMAIL_PROVIDER=ses`:
 5. Set `MAIL_FROM_ADDRESS` to an address on the verified domain and
    `MAIL_FROM_DOMAIN` to the MAIL FROM subdomain.
 
-Configure the SNS topic to use signature version 2 (SHA-256). BMS verifies each signature, checks the topic and handles repeat deliveries idempotently. Hard bounces and complaints are inserted into the
+Before upgrading or subscribing a production endpoint, set the trusted SNS topic to signature version 2. Production BMS requires SHA-256 for subscription confirmations and feedback. Use an AWS CLI session configured for the topic's Region.
+
+```bash
+aws sns set-topic-attributes --topic-arn "$SNS_TOPIC_ARN" --attribute-name SignatureVersion --attribute-value 2
+aws sns get-topic-attributes --topic-arn "$SNS_TOPIC_ARN" --query Attributes.SignatureVersion --output text
+```
+
+Verify the command returns `2`. BMS verifies each signature, checks the topic and handles repeat deliveries idempotently. Hard bounces and complaints are inserted into the
 global suppression ledger and evaluated by the deliverability circuit breaker.
 
 ## Launch sequence

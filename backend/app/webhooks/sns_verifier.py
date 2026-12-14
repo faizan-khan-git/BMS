@@ -227,14 +227,16 @@ def verify_sns_signature(payload: dict[str, Any]) -> bool:
 
     Uses the cryptography library if installed, or falls back to standard library RSA PKCS#1 v1.5 verification.
     """
-    if not settings.sns_verify_signature:
+    production = settings.app_env == "production"
+    if not production and not settings.sns_verify_signature:
         return True
 
     sig_b64 = payload.get("Signature")
     cert_url = payload.get("SigningCertURL")
     sig_ver = str(payload.get("SignatureVersion", ""))
 
-    if sig_ver not in {"1", "2"} or not sig_b64 or not cert_url:
+    supported_versions = {"2"} if production else {"1", "2"}
+    if sig_ver not in supported_versions or not sig_b64 or not cert_url:
         return False
 
     try:

@@ -154,11 +154,20 @@ jobs:
           "${compose[@]}" exec -T worker python -m app.worker --health
           "${compose[@]}" exec -T web python scripts/security_audit.py
           scanner=aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+          scan_status=0
           for service in web pgbouncer postgres redis caddy; do
             container=$("${compose[@]}" ps -q "$service")
             tag=$(docker inspect --format '{{.Config.Image}}' "$container")
             docker save -o "$RUNNER_TEMP/bms-image.tar" "$tag"
+            report="$RUNNER_TEMP/bms-$service-scan.json"
             docker run --rm -v "$RUNNER_TEMP/bms-image.tar:/scan/image.tar:ro" \
               -v bms-ci-trivy:/root/.cache/trivy "$scanner" image \
-              --scanners vuln --severity HIGH,CRITICAL --exit-code 1 --input /scan/image.tar
+              --scanners vuln --format json --input /scan/image.tar > "$report"
+            jq -er '.Results | length > 0' "$report" >/dev/null
+            count=$(jq '[.Results[] | .Vulnerabilities[]?] | length' "$report")
+            echo "::notice title=$service image scan::$count known vulnerabilities across all severities"
+            jq -r '.Results[] | .Vulnerabilities[]? | [.VulnerabilityID, .Severity, .PkgName, .InstalledVersion, .FixedVersion] | @tsv' "$report"
+            docker run --rm -v "$report:/scan/report.json:ro" "$scanner" convert \
+              --format table --severity HIGH,CRITICAL --exit-code 1 /scan/report.json || scan_status=1
           done
+          exit "$scan_status"
